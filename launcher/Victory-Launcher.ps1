@@ -475,7 +475,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16 -or $is8) { '4' } else { '2' })
     $e['VICTORY_LAND_THREADS'] = $(if ($is16) { '4' } else { '2' })
     $e['VICTORY_WIDE_SPIN'] = $(if ($is16) { '200' } else { '0' })
-    $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '16' } else { '4' })
+    $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '8' } else { '4' })
     $e['VICTORY_LIST_PRIORITY'] = '1'
     if (-not $is16) {
         $e['VICTORY_PROCESS_PRIORITY'] = 'normal'
@@ -504,6 +504,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
     if ($cfg.ReverbBypass) { $e['VICTORY_REVERB_BYPASS'] = '1' }
     $e['VICTORY_SHARED_HEAPS'] = '1'
+    $e['VICTORY_DRAWN_RESIDENCY'] = '0'
     $e['VICTORY_SKIP_EMPTY_LISTS'] = '1'
     $e['VICTORY_FFX_RENDER_ALIGN'] = '8'
     $e['VICTORY_PAGE_TAKE_UNION'] = '1'
