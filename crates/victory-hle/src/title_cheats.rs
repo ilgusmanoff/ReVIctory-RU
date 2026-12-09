@@ -3234,7 +3234,11 @@ fn periodic_tick(base: usize) {
         0
     };
     let switched_char = ped_model != 0 && ped_model != LAST_PED_MODEL_HASH.load(Relaxed);
-    if (!CATALOGS_LOADED.load(Relaxed) || switched_char)
+    // Gate auto-discovery on `ped != 0`: during boot / loading screens `ped == 0`
+    // and `weap_count == 0`, so scanning 10,007 ped buckets + 327 vehicles every
+    // 1.5 s blocked the title thread for ~110 ms 10× in a row before world entry.
+    if ped != 0
+        && (!CATALOGS_LOADED.load(Relaxed) || switched_char)
         && now_ms.saturating_sub(LAST_CATALOG_CHECK_MS.load(Relaxed)) >= 1500
     {
         LAST_CATALOG_CHECK_MS.store(now_ms, Relaxed);

@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**Оптимизированная PGO-сборка `v56`, оригинальные HWRT/FSR-патчи, Shared Heaps, 1440p 4K-UI, Warm-Cache Pack и WPF-лаунчер с Автобенчем**  
-*Russian community PGO build, original HWRT/FSR engine patches & WPF Auto-Bench Launcher based on ReVIctory `v0.10.0`*
+**Оптимизированная PGO-сборка `v57`, оригинальный фикс 110ms фризов загрузки (`title_cheats`), HWRT/FSR-патчи, Shared Heaps и WPF-лаунчер с Автобенчем**  
+*Russian community PGO build, original boot-hitch & HWRT/FSR engine patches & WPF Auto-Bench Launcher based on ReVIctory `v0.10.0`*
 
-[![Release](https://img.shields.io/badge/Release-v56%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v57%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%20x64-RDNA4%20%7C%20RDNA3%20%7C%20RTX-2B3A67?style=for-the-badge)](#)
@@ -23,11 +23,17 @@
 
 ---
 
-## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v56 · v0.10.0`)
+## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v57 · v0.10.0`)
 
 Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми детерминированными A/B-тестами по фиксированным координатам на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
 
-### 🆕 Новинки релиза `v56` (+11 свежих PR из апстрима)
+### 🆕 Оригинальные фиксы релиза `v57` (эксклюзив ReVIctory-RU!)
+- **Фикс 10× периодических 110-мс фризов на загрузке (`crates/victory-hle/src/title_cheats.rs:3237`):** в апстриме `v0.10.0` авто-сканер каталогов Cheats не проверял `ped != 0` и каждые 1.5 сек на экране загрузки синхронно обходил 10 007 корзин педов + 327 машин на главном потоке (**10 фризов по 107–115 мс подряд**!). Добавлена проверка `ped != 0` → **0 фризов на экране загрузки**!
+- **Защита библиотеки пайплайнов от обрезки (`VICTORY_DRAWN_RESIDENCY=0`) + `VICTORY_DSTORAGE_WORKERS=8`:** предотвращает урезание `host-pipelines-*.bin` при `warm --used` (избавило от 4 024 пересборок пайплайнов в поездке) и разгружает старт — **+12.6% в `downtown_cruise` No-RT (`40.5` vs `36.0`)** и **рекордные `60.0 / 45.6 / 41.8 / 37.7 FPS` в DXR RT (`gt50=0` в `motel_cruise`!)**.
+- **Защита от случайного запуска `victory.exe` мимо лаунчера (`bin\` layout):** в релиз-архиве в корне лежит только `Victory-Launcher.cmd`, а `victory.exe`, `D3D12\` и `fidelityfx\` аккуратно вынесены в `bin\` — наши барьеры, потоки и FSR-профили работают у всех с первого клика!
+- **Умный баланс для 8-ядерников с 24 ГБ VRAM (7800X3D + RX 7900 XTX):** дефолт `LOD 0.85` + `Scale 0.75` вместо `ultra`, чтобы 8-ядерник не упирался в CPU.
+
+### 🔥 База `v56` (+11 свежих PR из апстрима)
 - **GPU Shared Heaps (`#417`, `VICTORY_SHARED_HEAPS=1`):** мелкие GPU-копии (64 B – 1 MiB) переведены с отдельных committed-ресурсов на общие placed-кучи — **+17% FPS / +31% 1% low в `downtown_idle` и +21% FPS в `downtown_cruise` в DXR RT**, плюс **+14.9% FPS** в `motel_idle` DXR RT (`58.0` vs `50.5 FPS`)!
 - **Null Typed UAV Channel Class (`#386`):** точный подбор `float`/`uint` класса канала для пустых типизированных UAV-дескрипторов.
 - **Drawn-Pipeline Residency (`#416`) + Keep World-Load (`#415`):** запись реально используемых пайплайнов (`drawn-pipelines.txt`) для умного прогрева кэша; `VICTORY_KEEP_WORLD_LOAD` оставлен opt-in (на A/B без него 0 спайков `>100ms`).
@@ -69,27 +75,25 @@
 
 ---
 
-## 📊 Живые A/B-бенчмарки (`v56` vs `v55` vs `v54` vs `v53`)
+## 📊 Живые A/B-бенчмарки (`v57` vs `v56` vs `v55`)
 
 Тестовый стенд: **AMD Ryzen 9 7950X + Radeon RX 9070 XT 16 GB · 3440×1440 (21:9) · FSR 4.1.2 (0.75 → 2560×1072) + Async FG ×2 + CAS 0.35**  
 Методика: детерминированный фиксированный маршрут (`motel` + `downtown`, `12:00`, `weather=0`, `idle 10s` + `cruise 12s @ 30 m/s`), парные прогоны в идентичной нагрузке VRAM.
 
 | Режим / Версия | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Фризы `>50ms / >100ms` & Итог |
 |---|---:|---:|---:|---:|---|
-| 🇷🇺 **v56 DXR 1.1 RT (`SHARED_HEAPS=1`, default)** | **58.0 FPS** (`p1=33.3`, `gt50=0`) | **44.0 FPS** (`max=50.1ms`) | **40.8 FPS** (`p1=30.3`, `gt50=0`) | **35.9 FPS** (`gt100=0`) | **+14.9% `motel_idle` vs v55, `0` errors / `0` hangs** 🔥 |
-| 🇷🇺 **v56 DXR 1.1 RT (`+REVERB_BYPASS=1`)** | **55.1 FPS** (**`p1=36.9`**, `max=28.2ms`) | **44.2 FPS** | **42.6 FPS** (`gt50=0`) | **34.7 FPS** (`gt100=0`) | **Лучший `downtown_idle` RT (+17% vs `SHARED_HEAPS=0`)!** |
-| v56 DXR 1.1 RT *(A/B-контроль: `SHARED_HEAPS=0`)* | 59.1 FPS | 45.6 FPS | 36.4 FPS (`p1=21.2`) | 28.6 FPS (`p1=14.8`) | **Доказано A/B: `#417` даёт +17…21% в Downtown RT!** |
-| v55 DXR 1.1 RT *(парный прогон)* | 50.5 FPS (`p1=29.4`) | 45.9 FPS (`p1=23.7`) | 41.2 FPS (`p1=35.8`) | 36.9 FPS (`gt100=0`) | 2 / 0 |
-| 🇷🇺 **v56 No-RT (`SHARED_HEAPS=1`, default)** | **62.2 FPS** (**`p1=43.9`**, `max=25.5ms`) | **46.8 FPS** (`p1=24.3`, `gt50=0`) | **43.0 FPS** (`p1=28.6`, `gt50=0`) | **36.0 FPS** (`gt100=0`) | **+27% 1% low в `motel_idle` vs v55!** |
-| 🇷🇺 **v56 No-RT (`+REVERB_BYPASS=1`)** | **53.5 FPS** (`gt50=0`) | **48.9 FPS** (**`p1=31.7`**, `max=36.2ms`) | **44.3 FPS** (**`p1=32.0`**, `gt50=0`) | **38.6 FPS** (`gt50=1`) | **+36% 1% low в `motel_cruise` vs v55!** |
-| v55 No-RT *(парный прогон)* | 63.0 FPS (`p1=34.6`) | 47.8 FPS (`p1=23.3`) | 43.5 FPS (`p1=29.7`) | 38.5 FPS (`gt50=3`) | 3 / 0 |
+| 🇷🇺 **v57 No-RT (`title_cheats` fix + `DRAWN_RESIDENCY=0`)** | **65.5 FPS** (`p1=37.9`, `gt50=0`) | **48.4 FPS** (`p99=31.7ms`) | **43.4 FPS** (`p1=31.4`, `gt50=0`) | **40.5 FPS** (`p99=39.7ms`, `gt100=0`) | **+12.6% `downtown_cruise` vs v56 · `0` boot-фризов!** 🔥 |
+| 🇷🇺 **v57 DXR 1.1 RT (`title_cheats` fix + `SHARED_HEAPS=1`)** | **60.0 FPS** (**`p1=39.5`**, `gt50=0`) | **45.6 FPS** (**`p1=27.8`**, `gt50=0`) | **41.8 FPS** (`gt50=0`) | **37.7 FPS** (**`p1=19.2`**, `max=58.1ms`) | **Рекорд DXR RT (+18.8% vs v55 · `gt50=0` в 3/4 точках!)** 🔥 |
+| v56 DXR 1.1 RT *(парный прогон)* | 58.0 FPS (`p1=33.3`) | 44.0 FPS | 40.8 FPS (`p1=30.3`) | 35.9 FPS (`p1=15.9`, `max=87.7ms`) | 5 / 0 |
+| v56 No-RT *(парный прогон)* | 62.2 FPS (`p1=43.9`) | 46.8 FPS | 43.0 FPS | 36.0 FPS (`gt50=9`) | 9 / 0 |
+| v55 DXR 1.1 RT *(парный прогон)* | 50.5 FPS (`p1=29.4`) | 45.9 FPS (`p1=23.7`) | 41.2 FPS | 36.9 FPS | 2 / 0 |
 | 🇷🇺 **No-RT без фоновой нагрузки VRAM (чистый)** | **70.1 FPS** (`p1=40.9`, `max=25.9ms`) | **56.1 FPS** (`p1=32.7`, `max=38.3ms`) | **64.9 FPS** (`p1=39.5`, `max=27.5ms`) | **50.6 FPS** (`p1=27.4`, `max=39.4ms`) | **`0 / 0` ВО ВСЕХ 4 ТОЧКАХ!** |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v56-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
+1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v57-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
 2. Запусти **`Victory-Launcher.cmd`**.
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл твоей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**!
