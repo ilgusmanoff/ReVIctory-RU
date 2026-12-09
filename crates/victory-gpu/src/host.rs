@@ -1466,6 +1466,32 @@ pub(crate) fn wait_card(event: HANDLE) {
     }
 }
 
+/// What the card side of the submissions is waiting on, for the freeze report:
+/// the last submitted value, what each queue signalled and completed, and the
+/// cross-queue waits. Locks are tried, never waited for: a frozen thread may
+/// hold one, and saying so is the report.
+pub(crate) fn wait_summary() -> String {
+    let Some(host) = host() else {
+        return "  no card side yet (the device is not made)\\n".to_owned();
+    };
+    let submitted = host
+        .submitted
+        .try_lock()
+        .map_or_else(|_| "being changed by a frozen thread".to_owned(), |value| value.to_string());
+    let waited = host
+        .waited
+        .try_lock()
+        .map_or_else(|_| "being changed by a frozen thread".to_owned(), |value| format!("{value:?}"));
+    let load = |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::Relaxed);
+    let signalled = [load(&host.signalled[0]), load(&host.signalled[1])];
+    let sends_at = [load(&host.sends_at[0]), load(&host.sends_at[1])];
+    // SAFETY: a live fence; reading its completed value is a plain query.
+    let completed = unsafe { [host.fence.GetCompletedValue(), host.compute_fence.GetCompletedValue()] };
+    format!(
+        "  last submitted {submitted}, signalled {signalled:?}, completed {completed:?}, cross-queue waits {waited}, uploads sent at {sends_at:?}\n"
+    )
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -11379,6 +11405,20 @@ impl Host {
     ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // Host-side copies of 1 MiB and less that the GPU writes and uses
+        // (what a submission's shaders wrote put back, a list's budgets,
+        // lookups, small copies by address) share resident heap slabs instead
+        // of taking a committed buffer each at world entry and at frame
+        // resets (`crate::shared_pool`). The slab was made resident and its
+        // mapping waited for when the pool made it, and the placed resource is
+        // zeroed when its slots held another buffer, so this is the buffer
+        // asked for but for its allocation.
+        // `VICTORY_SHARED_HEAPS=0`: committed buffers again.
+        if size <= crate::shared_pool::SMALL_MOST
+            && let Some(placed) = crate::shared_pool::small_host_copy(self, size, true)
+        {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,

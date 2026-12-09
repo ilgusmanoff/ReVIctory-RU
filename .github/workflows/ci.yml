@@ -27,15 +27,20 @@ jobs:
       - name: Workspace check
         run: cargo check --workspace --locked
       - name: Core unit tests
-        run: cargo test -p victory-core --lib --locked
-      - name: HLE unit tests (DirectStorage, Input, Vehicle)
-        run: cargo test -p victory-hle --lib --locked -- dstorage gameinput vehicle
-      - name: GPU unit tests (Compose, Finals, Overlay)
-        run: cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay::
-      - name: Loader unit tests (Resolution & HUD scale)
-        run: cargo test -p victory-loader --lib --locked -- resolution::
-      - name: App unit tests (FSR scale)
-        run: cargo test -p victory --bin victory --locked -- fsr_4k
+        run: |
+          cargo test -p victory-core --lib --locked
+      - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle)
+        run: |
+          cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle
+      - name: GPU unit tests (Compose, Descriptor, Finals, Overlay, Pipeline, SharedPool)
+        run: |
+          cargo test -p victory-gpu --lib --locked -- compose:: descriptor:: finals:: overlay:: pipeline:: shared_pool:: --test-threads=1
+      - name: Loader unit tests (Resolution, Freeze, HUD scale)
+        run: |
+          cargo test -p victory-loader --lib --locked -- resolution:: freeze::
+      - name: App unit tests (FSR scale, Pack, Prompts)
+        run: |
+          cargo test -p victory --bin victory --locked -- fsr_4k pack prompts
 
   launcher-check:
     name: Launcher Syntax & Policy Check

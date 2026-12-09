@@ -108,20 +108,41 @@ mod ui_plane;
 /// custom or ultrawide resolution.
 const KEPT_STOCK_MODES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// Returns the primary desktop monitor's `(width, height)` on Windows (even-rounded).
+/// An even `(width, height)` inside the title's output range, or `None`.
+#[cfg(any(windows, test))]
+fn usable_monitor_size(w: i32, h: i32) -> Option<(u32, u32)> {
+    if w < 640 || h < 360 {
+        return None;
+    }
+    let w = (w as u32) & !1;
+    let h = (h as u32) & !1;
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+}
+
+/// Returns the primary display's real `(width, height)` on Windows
+/// (even-rounded).
+///
+/// The display mode is what the panel actually shows; `GetSystemMetrics` is
+/// virtualized on a scaled desktop, so on a 150 % display it undershoots the
+/// resolution `VICTORY_OUTPUT=native` is asking for. The system metric is
+/// only the fallback when the mode query fails.
 #[cfg(windows)]
 pub fn primary_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: `mode` is zeroed with `dmSize` set and the call writes it.
+    let mode_size = unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let ok = EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode);
+        (ok != 0).then_some((mode.dmPelsWidth as i32, mode.dmPelsHeight as i32))
+    };
+    if let Some((w, h)) = mode_size.and_then(|(w, h)| usable_monitor_size(w, h)) {
+        return Some((w, h));
+    }
     // SAFETY: plain system metric queries.
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if w >= 640 && h >= 360 {
-        let w = (w as u32) & !1;
-        let h = (h as u32) & !1;
-        if (640..=7680).contains(&w) && (360..=4320).contains(&h) {
-            return Some((w, h));
-        }
-    }
-    None
+    usable_monitor_size(w, h)
 }
 
 #[cfg(not(windows))]
@@ -1195,11 +1216,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
             let value = format!("{w}x{h} scene, 3840x2160 interface");
             // `requested` checked above, so the patch exists.
             let code = ui_plane::output_code(w, h).expect("split output has a patch");
+            let pool_bytes = ui_plane::split_pool_bytes((w, h));
             asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
             asked.push((
                 &POOL_SIZE,
-                pool_size_code(ui_plane::SPLIT_POOL_BYTES),
-                format!("{} MiB for {value}", ui_plane::SPLIT_POOL_BYTES >> 20),
+                pool_size_code(pool_bytes),
+                format!("{} MiB for {value}", pool_bytes >> 20),
             ));
             asked.push((&OUTPUT, code, value));
         } else {
@@ -1376,6 +1398,11 @@ mod tests {
         assert_eq!(map_layout((1920, 1080), Some((3840, 2160))), ((3840, 2160), None));
         // 720p split: the same interface plane.
         assert_eq!(map_layout((1280, 720), Some((3840, 2160))), ((3840, 2160), None));
+        // 1440p split: the same native 4K plane (1.5x), so the map is 4K too.
+        let interface_1440 = ui_plane::interface_size((2560, 1440))
+            .expect("1440p carries the native 4K interface plane");
+        assert_eq!(interface_1440, (3840, 2160));
+        assert_eq!(map_layout((2560, 1440), Some(interface_1440)), ((3840, 2160), None));
         // Off (the default): the output size as today, with the cursor moved
         // from physical output pixels into the 3840x2160 safezone (the
         // interface scale, 2x at 1080p).
@@ -2057,5 +2084,16 @@ mod tests {
 
     fn slow_close(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+    }
+
+    /// Q0-6: the size query keeps only even sizes the title accepts.
+    #[cfg(any(windows, test))]
+    #[test]
+    fn monitor_sizes_are_even_and_in_range() {
+        assert_eq!(usable_monitor_size(2560, 1440), Some((2560, 1440)));
+        assert_eq!(usable_monitor_size(2561, 1441), Some((2560, 1440)));
+        assert_eq!(usable_monitor_size(1919, 1079), Some((1918, 1078)));
+        assert_eq!(usable_monitor_size(320, 200), None);
+        assert_eq!(usable_monitor_size(8000, 1440), None);
     }
 }

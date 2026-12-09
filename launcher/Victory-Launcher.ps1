@@ -272,6 +272,8 @@ function Load-Config($hw) {
             CasSharpen      = $true
             NightShadowLift = $false
             CompactHud      = $false
+            ReverbBypass    = $false
+            SplitUi1440p    = $false
         }
         Save-Config $cfg
     }
@@ -284,7 +286,9 @@ function Load-Config($hw) {
         @('Vrs', $false),
         @('CasSharpen', $true),
         @('NightShadowLift', $false),
-        @('CompactHud', $false)
+        @('CompactHud', $false),
+        @('ReverbBypass', $false),
+        @('SplitUi1440p', $false)
     )) {
         if ($null -eq $cfg.PSObject.Properties[$pair[0]]) {
             $cfg | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
@@ -321,10 +325,10 @@ function Save-Config($cfg) {
     } catch {}
 }
 
-function Is-SpartaInstalled { return $false }
-function Is-SpartaRunning { return $false }
-function Stop-Sparta {}
-function Start-Sparta {}
+function Is-BgVramInstalled { return $false }
+function Is-BgVramRunning { return $false }
+function Stop-BgVram {}
+function Start-BgVram {}
 
 function Get-HvciInfo {
     $vbsLive = $false; $hvciLive = $false
@@ -405,7 +409,7 @@ function Create-DesktopShortcut([string]$Name, [string]$ExtraArgs) {
     $s.Save()
 }
 
-function Build-EnvMap($cfg, $hw, [bool]$spartaRunning) {
+function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e = @{}
     if ($cfg.GameExe) { $e['VICTORY_GAME_DIR'] = (Split-Path -Parent $cfg.GameExe) }
     $ffx = Find-FidelityFxDir
@@ -493,10 +497,12 @@ function Build-EnvMap($cfg, $hw, [bool]$spartaRunning) {
     if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
     $e['VICTORY_COMMIT_VALVE'] = '0'
     $e['VICTORY_GPU_DETILE'] = '0'
-    # v55 clean PGO (no diagnostics) on v0.10.0 (v26) + #382/#383/#385/#374/#376 + #350/#351/#354/#355/#364 + larp-amd #725 + HWRT split + A/B barriers
+    # v56 clean PGO (no diagnostics) on v0.10.0 (v26) + #382/#383/#385/#374/#376/#350/#351/#354/#355/#364 + #386/#398/#399/#401/#403/#404/#413-#417 + larp-amd #725 + HWRT split + A/B barriers
     if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
+    if ($cfg.ReverbBypass) { $e['VICTORY_REVERB_BYPASS'] = '1' }
+    $e['VICTORY_SHARED_HEAPS'] = '1'
     $e['VICTORY_SKIP_EMPTY_LISTS'] = '1'
     $e['VICTORY_FFX_RENDER_ALIGN'] = '8'
     $e['VICTORY_PAGE_TAKE_UNION'] = '1'
@@ -596,12 +602,12 @@ function Build-EnvMap($cfg, $hw, [bool]$spartaRunning) {
         $e['VICTORY_VRAM_TARGET_PERCENT'] = '76'
         $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '84'
     }
-    $useMip = ($cfg.MipDropMode -eq 'on') -or ($cfg.MipDropMode -eq 'auto' -and (($spartaRunning -and $hw.VramGb -le 18) -or $hw.VramGb -le 13))
+    $useMip = ($cfg.MipDropMode -eq 'on') -or ($cfg.MipDropMode -eq 'auto' -and (($BgVramRunning -and $hw.VramGb -le 18) -or $hw.VramGb -le 13))
     if ($useMip) { $e['VICTORY_TEXTURE_MIP_DROP'] = '1' }
 
     switch ($cfg.DisplayProfile) {
         'ultrawide' { $e['VICTORY_OUTPUT'] = '3440x1440'; $e['VICTORY_ULTRAWIDE'] = '1' }
-        '2k'        { $e['VICTORY_OUTPUT'] = '2560x1440' }
+        '2k'        { $e['VICTORY_OUTPUT'] = '2560x1440'; if ($cfg.SplitUi1440p) { $e['VICTORY_SPLIT_UI_4K'] = '1' } }
         '1080p'     { $e['VICTORY_OUTPUT'] = '1920x1080'; $e['VICTORY_SPLIT_UI_4K'] = '1' }
         default     { } # tv4k = stock 3840x2160
     }
@@ -817,7 +823,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v55 Auto-Bench  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v56 Auto-Bench  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -995,7 +1001,7 @@ if ($Quick) {
         exit 1
     }
     if ($cfg.GameExe -and (Test-Path $cfg.GameExe)) {
-        $envMap = Build-EnvMap $cfg $hw (Is-SpartaRunning)
+        $envMap = Build-EnvMap $cfg $hw (Is-BgVramRunning)
         $ci = Check-Cache $victoryExe $envMap
         if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0 -or $ci.UsedMissing -gt 0)) {
             if (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0) {
@@ -1016,7 +1022,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v55 — Launcher"
+        Title="ReVIctory RU v56 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1390,7 +1396,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v55 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v56 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1410,16 +1416,16 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                     <TextBlock x:Name="txtHvci" Text="HVCI / VBS: проверка..." FontFamily="Segoe UI Semibold" FontSize="11.5" Foreground="#C4CEE4" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
-                            <Border x:Name="pillSparta" CornerRadius="8" Background="#CC121725" BorderBrush="#2B3650" BorderThickness="1" Padding="10,3" Margin="7,0,0,0">
+                            <Border x:Name="pillBgVram" CornerRadius="8" Background="#CC121725" BorderBrush="#2B3650" BorderThickness="1" Padding="10,3" Margin="7,0,0,0">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <Ellipse x:Name="dotSparta" Grid.Column="0" Width="7" Height="7" Fill="#00E5C0" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="txtSparta" Grid.Column="1" Text="DXR 1.1 Ready" FontFamily="Segoe UI Semibold" FontSize="11.5" Foreground="#C4CEE4" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                    <Button x:Name="btnSpartaToggle" Grid.Column="2" Content="Вырубить" Height="22" Padding="8,0" FontSize="11" Style="{StaticResource ToolBtn}" Margin="6,0,0,0" Visibility="Collapsed"/>
+                                    <Ellipse x:Name="dotBgVram" Grid.Column="0" Width="7" Height="7" Fill="#00E5C0" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="txtBgVram" Grid.Column="1" Text="DXR 1.1 Ready" FontFamily="Segoe UI Semibold" FontSize="11.5" Foreground="#C4CEE4" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                    <Button x:Name="btnBgVramToggle" Grid.Column="2" Content="Вырубить" Height="22" Padding="8,0" FontSize="11" Style="{StaticResource ToolBtn}" Margin="6,0,0,0" Visibility="Collapsed"/>
                                 </Grid>
                             </Border>
                         </UniformGrid>
@@ -1578,6 +1584,10 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                           ToolTip="Мягкий ночной shadow-lift 0.35 (высветляет глухие тени ночью, днём не влияет)."/>
                                 <CheckBox x:Name="chkCompactHud" Content="Компактный HUD (85%)" Style="{StaticResource ToggleTile}"
                                           ToolTip="VICTORY_HUD_SCALE=0.85 — делает мини-карту и интерфейс аккуратнее на 21:9 и 2K."/>
+                                <CheckBox x:Name="chkReverbBypass" Content="Байпас реверб (CPU)" Style="{StaticResource ToggleTile}"
+                                          ToolTip="VICTORY_REVERB_BYPASS=1 — отключает тяжёлую CPU-свёртку эха (+1% Low в No-RT, экономит процессор)."/>
+                                <CheckBox x:Name="chkSplitUi1440" Content="4K UI на 1440p" Style="{StaticResource ToggleTile}"
+                                          ToolTip="VICTORY_SPLIT_UI_4K=1 для профиля 2K (2560×1440): чёткий 4K-интерфейс поверх сцены 1440p (#403)."/>
                             </WrapPanel>
                         </StackPanel>
                     </Border>
@@ -1709,14 +1719,14 @@ if ($icoPath -and $icoPath.EndsWith('.ico')) {
 $ui = @{}
 foreach ($name in @(
     'DragHeader','btnMin','btnClose','imgHeroBg','imgLogo','txtLogoFallback','lblHw',
-    'pillCache','dotCache','txtCache','pillHvci','dotHvci','txtHvci','pillSparta','dotSparta','txtSparta','btnSpartaToggle',
+    'pillCache','dotCache','txtCache','pillHvci','dotHvci','txtHvci','pillBgVram','dotBgVram','txtBgVram','btnBgVramToggle',
     'tabHome','tabGraphics','tabSystem','txtLiveSummary',
     'pageHome','pageGraphics','pageSystem',
     'btnPresetFps','btnPresetRt','btnPresetUltra',
     'btnProfUltrawide','btnProfTv4k','btnProf2k','btnProf1080p',
     'chkHwRt','chkFg','chkHdr','chkDirectMouse','chkSkipIntro',
     'cmbUpscaler','cmbScale','cmbLod','cmbMipDrop',
-    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkNightLift','chkCompactHud',
+    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkNightLift','chkCompactHud','chkReverbBypass','chkSplitUi1440',
     'txtGameExe','btnBrowse','btnWarm','btnWarmBoth','btnHvci','btnRxTweaks','btnApollo','btnLog','btnOpenLogs','btnShortcut',
     'btnBenchCurrent','btnBenchRtAb','btnBenchScaleAb','btnBenchLast',
     'lblStatus','progress','btnPlay','txtPlayBtn','btnPlayTv'
@@ -1758,7 +1768,7 @@ function Set-Busy([bool]$busy, [string]$text) {
     $ui.btnBenchCurrent.IsEnabled = (-not $busy)
     $ui.btnBenchRtAb.IsEnabled = (-not $busy)
     $ui.btnBenchScaleAb.IsEnabled = (-not $busy)
-    $ui.btnSpartaToggle.IsEnabled = (-not $busy)
+    $ui.btnBgVramToggle.IsEnabled = (-not $busy)
     $ui.progress.Visibility = $(if ($busy) { 'Visible' } else { 'Collapsed' })
     Set-Status $text $(if ($busy) { '#FFB347' } else { '#98A5C2' })
 }
@@ -1843,7 +1853,7 @@ function Refresh-CachePillOnly {
         return
     }
     $tag = if ($cfg.HwRt) { 'Кэш RT' } else { 'Кэш No-RT' }
-    $envMap = Build-EnvMap $cfg $hw (Is-SpartaRunning)
+    $envMap = Build-EnvMap $cfg $hw (Is-BgVramRunning)
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked) {
         if ($ci.ShadersFresh -and $ci.ShadersCount -gt 0 -and $ci.UsedMissing -eq 0) {
@@ -1890,9 +1900,11 @@ function Sync-ConfigToUI {
     $ui.chkCpuTurbo.IsChecked    = [bool]$cfg.CpuTurbo
     $ui.chkDirectMouse.IsChecked = [bool]$cfg.DirectMouse
     $ui.chkHwRt.IsChecked        = [bool]$cfg.HwRt
-    $ui.chkCas.IsChecked         = [bool]$cfg.CasSharpen
-    $ui.chkNightLift.IsChecked   = [bool]$cfg.NightShadowLift
-    $ui.chkCompactHud.IsChecked  = [bool]$cfg.CompactHud
+    $ui.chkCas.IsChecked          = [bool]$cfg.CasSharpen
+    $ui.chkNightLift.IsChecked    = [bool]$cfg.NightShadowLift
+    $ui.chkCompactHud.IsChecked   = [bool]$cfg.CompactHud
+    $ui.chkReverbBypass.IsChecked = [bool]$cfg.ReverbBypass
+    $ui.chkSplitUi1440.IsChecked  = [bool]$cfg.SplitUi1440p
         $ui.txtGameExe.Text          = $(if ($cfg.GameExe) { $cfg.GameExe } else { '(не выбран — нажми «Выбрать...»)' })
     $script:loadingUi = $false
     Update-LiveSummary
@@ -1917,6 +1929,8 @@ function Sync-UIToConfig([bool]$recheckCache = $false) {
     $cfg.CasSharpen      = ($ui.chkCas.IsChecked -eq $true)
     $cfg.NightShadowLift = ($ui.chkNightLift.IsChecked -eq $true)
     $cfg.CompactHud      = ($ui.chkCompactHud.IsChecked -eq $true)
+    $cfg.ReverbBypass    = ($ui.chkReverbBypass.IsChecked -eq $true)
+    $cfg.SplitUi1440p    = ($ui.chkSplitUi1440.IsChecked -eq $true)
     Save-Config $cfg
     Update-LiveSummary
     if ($recheckCache) { Refresh-CachePillOnly }
@@ -1936,27 +1950,27 @@ function Refresh-Badges {
     $ui.btnRxTweaks.Content = $(if ($rxOn) { 'Твики травы: ВКЛ ✓' } else { 'Твики травы/теней' })
     $ui.btnRxTweaks.Foreground = BrushHex $(if ($rxOn) { '#00E5C0' } else { '#E7ECF8' })
 
-    if (Is-SpartaInstalled) {
-        $spOn = Is-SpartaRunning
-        $ui.btnSpartaToggle.Visibility = 'Visible'
+    if (Is-BgVramInstalled) {
+        $spOn = Is-BgVramRunning
+        $ui.btnBgVramToggle.Visibility = 'Visible'
         if ($spOn) {
-            $ui.txtSparta.Text = 'VRAM занято'
-            $ui.txtSparta.Foreground = BrushHex '#FFB347'
-            $ui.dotSparta.Fill = BrushHex '#FFB347'
-            $ui.btnSpartaToggle.Content = 'Вырубить'
-            $ui.btnSpartaToggle.Foreground = BrushHex '#FF6B6B'
+            $ui.txtBgVram.Text = 'VRAM занято'
+            $ui.txtBgVram.Foreground = BrushHex '#FFB347'
+            $ui.dotBgVram.Fill = BrushHex '#FFB347'
+            $ui.btnBgVramToggle.Content = 'Вырубить'
+            $ui.btnBgVramToggle.Foreground = BrushHex '#FF6B6B'
         } else {
-            $ui.txtSparta.Text = 'VRAM свободна ✓'
-            $ui.txtSparta.Foreground = BrushHex '#00F0C8'
-            $ui.dotSparta.Fill = BrushHex '#00E5C0'
-            $ui.btnSpartaToggle.Content = 'Включить'
-            $ui.btnSpartaToggle.Foreground = BrushHex '#00E5C0'
+            $ui.txtBgVram.Text = 'VRAM свободна ✓'
+            $ui.txtBgVram.Foreground = BrushHex '#00F0C8'
+            $ui.dotBgVram.Fill = BrushHex '#00E5C0'
+            $ui.btnBgVramToggle.Content = 'Включить'
+            $ui.btnBgVramToggle.Foreground = BrushHex '#00E5C0'
         }
     } else {
-        $ui.btnSpartaToggle.Visibility = 'Collapsed'
-        $ui.txtSparta.Text = "DXR 1.1 RT Ready ✓ · $($hw.VramGb) ГБ"
-        $ui.txtSparta.Foreground = BrushHex '#00F0C8'
-        $ui.dotSparta.Fill = BrushHex '#00E5C0'
+        $ui.btnBgVramToggle.Visibility = 'Collapsed'
+        $ui.txtBgVram.Text = "DXR 1.1 RT Ready ✓ · $($hw.VramGb) ГБ"
+        $ui.txtBgVram.Foreground = BrushHex '#00F0C8'
+        $ui.dotBgVram.Fill = BrushHex '#00E5C0'
     }
 
     $hv = Get-HvciInfo
@@ -2025,7 +2039,7 @@ function Do-Warm([bool]$BothModes = $false) {
     if (-not $cfg.GameExe -or -not (Test-Path $cfg.GameExe)) { Pick-GameExe; if (-not $cfg.GameExe) { return } }
     if (Get-Process -Name 'victory' -ErrorAction SilentlyContinue) { [System.Windows.MessageBox]::Show('Закрой игру перед прогревом кэша.', 'Прогрев', 'OK', 'Warning') | Out-Null; return }
 
-    $sp = Is-SpartaRunning
+    $sp = Is-BgVramRunning
     if ($BothModes) {
         $cNoRt = $cfg.PSObject.Copy(); $cNoRt.HwRt = $false
         $cRt   = $cfg.PSObject.Copy(); $cRt.HwRt = $true
@@ -2089,14 +2103,16 @@ function Do-Launch([bool]$ForceTv4k) {
         CasSharpen      = [bool]$cfg.CasSharpen
         NightShadowLift = [bool]$cfg.NightShadowLift
         CompactHud      = $(if ($ForceTv4k) { $false } else { [bool]$cfg.CompactHud })
+        ReverbBypass    = [bool]$cfg.ReverbBypass
+        SplitUi1440p    = $(if ($ForceTv4k) { $false } else { [bool]$cfg.SplitUi1440p })
     }
 
-    $envMap = Build-EnvMap $runCfg $hw (Is-SpartaRunning)
+    $envMap = Build-EnvMap $runCfg $hw (Is-BgVramRunning)
     $modeLabel = if ($runCfg.HwRt) { 'DXR 1.1 RT' } else { 'No-RT' }
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v55 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v56 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap | Out-Null
@@ -2125,7 +2141,7 @@ function Do-AutoBench([string]$mode) {
     if (Get-Process -Name 'victory' -ErrorAction SilentlyContinue) { [System.Windows.MessageBox]::Show('Закрой игру перед запуском автобенча.', 'Автобенч', 'OK', 'Warning') | Out-Null; return }
 
     $benchToml = Ensure-BenchToml
-    $sp = Is-SpartaRunning
+    $sp = Is-BgVramRunning
     $cases = @()
     $title = ''
 
@@ -2253,7 +2269,7 @@ $ui.btnProf2k.Add_Click({ $cfg.DisplayProfile = '2k'; if ($cfg.Scale -eq '0.67' 
 $ui.btnProf1080p.Add_Click({ $cfg.DisplayProfile = '1080p'; if ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
 
 foreach ($cb in @($ui.cmbUpscaler,$ui.cmbScale,$ui.cmbLod,$ui.cmbMipDrop)) { $cb.Add_SelectionChanged({ Sync-UIToConfig $false }) }
-foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkNightLift,$ui.chkCompactHud)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
+foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkNightLift,$ui.chkCompactHud,$ui.chkReverbBypass,$ui.chkSplitUi1440)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
 $ui.chkHwRt.Add_Click({ Sync-UIToConfig $true })
 
 $ui.btnBrowse.Add_Click({ Pick-GameExe })
@@ -2262,14 +2278,14 @@ $ui.btnWarmBoth.Add_Click({ Do-Warm $true })
 $ui.pillCache.Add_MouseLeftButtonUp({ Do-Warm $false })
 $ui.btnHvci.Add_Click({ Show-HvciDialog })
 $ui.pillHvci.Add_MouseLeftButtonUp({ Show-HvciDialog })
-$ui.btnSpartaToggle.Add_Click({
-    if (Is-SpartaRunning) {
+$ui.btnBgVramToggle.Add_Click({
+    if (Is-BgVramRunning) {
         Set-Busy $true 'Освобождение VRAM...'
-        Stop-Sparta
+        Stop-BgVram
         Set-Busy $false 'Видеопамять свободна!'
     } else {
         Set-Busy $true 'Обновление статуса...'
-        Start-Sparta
+        Start-BgVram
         Start-Sleep -Seconds 2
         Set-Busy $false 'Готово.'
     }

@@ -97,6 +97,14 @@ pub mod phone_screen;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+/// The PNG writer the diagnostic dumps and the F12 screenshot share.
+#[cfg(windows)]
+mod png;
+/// F12 screenshots: the next presented full-size frame saved as a PNG.
+#[cfg(windows)]
+pub mod screenshot;
+/// In-game problem marking (numpad 1-9) and the scrubbed problem report.
+pub mod problem;
 #[cfg(windows)]
 mod card_pool;
 mod shared_pool;
@@ -108,6 +116,10 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+mod lastop;
+#[cfg(windows)]
+mod freeze;
 pub(crate) mod queues;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -131,6 +143,8 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod soft;
+#[cfg(windows)]
+mod stage;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -165,6 +179,8 @@ mod texback;
 pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use freeze::{freeze_snapshot, frames_presented};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
