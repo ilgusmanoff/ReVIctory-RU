@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Profile = '',
     [string]$Quick = '',
     [switch]$SetHvci,
@@ -116,6 +116,7 @@ if ($InstallApollo) {
 # ─── Helper Functions ──────────────────────────────────────────────────────────
 function Find-VictoryExe {
     $cands = @(
+        (Join-Path $ScriptDir 'bin\victory.exe'),
         (Join-Path $ScriptDir 'victory.exe'),
         (Join-Path $ScriptDir 'target\release\victory.exe'),
         (Join-Path $ScriptDir '..\target\release\victory.exe')
@@ -124,10 +125,10 @@ function Find-VictoryExe {
     return $null
 }
 
-function Is-PortableLayout { return (Test-Path (Join-Path $ScriptDir 'victory.exe')) }
+function Is-PortableLayout { return ((Test-Path (Join-Path $ScriptDir 'bin\victory.exe')) -or (Test-Path (Join-Path $ScriptDir 'victory.exe'))) }
 
 function Find-FidelityFxDir {
-    foreach ($sub in @('fidelityfx', 'bin\fidelityfx-2.4.0')) {
+    foreach ($sub in @('bin\fidelityfx', 'fidelityfx', 'bin\fidelityfx-2.4.0')) {
         $d = Join-Path $ScriptDir $sub
         if ((Test-Path $d) -and (Test-Path (Join-Path $d 'amd_fidelityfx_upscaler_dx12.dll'))) { return $d }
     }
@@ -256,8 +257,8 @@ function Load-Config($hw) {
             GameExe        = (AutoFind-GameExe)
             DisplayProfile = $prof
             Upscaler       = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-            Scale          = $(if ($prof -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -eq '2k') { '0.85' } else { '0.75' })
-            LodPreset      = $(if ($hw.LogicalCores -ge 28 -or ($hw.LogicalCores -ge 16 -and $hw.VramGb -gt 18)) { 'ultra' } elseif ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
+            Scale          = $(if ($prof -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } else { '0.75' })
+            LodPreset      = $(if ($hw.LogicalCores -ge 28) { 'ultra' } elseif ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
             MipDropMode    = $(if ($hw.VramGb -le 13) { 'on' } elseif ($hw.VramGb -le 18) { 'auto' } else { 'off' })
             FrameGen       = $true
             AsyncFrameGen  = [bool]$hw.IsRdna4
@@ -684,7 +685,7 @@ function Check-Cache($victoryExe, $envMap) {
 
 function Run-VictorySync($victoryExe, [string]$arguments, $envMap) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo($victoryExe, $arguments)
-    $psi.WorkingDirectory = $ScriptDir
+    $psi.WorkingDirectory = (Split-Path -Parent $victoryExe)
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     Apply-EnvToPsi $psi $envMap
@@ -762,7 +763,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
     $runEnv['VICTORY_BENCH_MUTE'] = '1'
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo($victoryExe, ("run `"$gameExe`" --execute"))
-    $psi.WorkingDirectory = $ScriptDir
+    $psi.WorkingDirectory = (Split-Path -Parent $victoryExe)
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     Apply-EnvToPsi $psi $runEnv
