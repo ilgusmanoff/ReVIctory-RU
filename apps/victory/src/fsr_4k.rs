@@ -84,16 +84,81 @@ impl FsrPreset {
         }
     }
 
+    /// Effective scale: `VICTORY_FSR_SCALE` (0.4..=1.0) if set, otherwise the
+    /// preset's built-in scale; optionally aligned down so both scene sides are
+    /// multiples of `VICTORY_FFX_RENDER_ALIGN` (e.g. 8 for cloud compute pass).
+    pub(super) fn effective_scale_for(self, output: [u32; 2]) -> f32 {
+        let base = custom_scale().unwrap_or_else(|| self.render_scale());
+        align_scale(base, output, render_align())
+    }
+
     /// The size the scene is drawn at for an output of `output`: the
     /// title's own arithmetic (single precision, cut off).
     pub(super) fn render_size_for(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|size| (size as f32 * self.render_scale()) as u32)
+        let scale = self.effective_scale_for(output);
+        output.map(|size| (size as f32 * scale) as u32)
     }
 
     #[cfg(test)]
     pub(super) fn render_size(self) -> [u32; 2] {
         self.render_size_for([3840, 2160])
     }
+}
+
+/// Optional scene side alignment (`VICTORY_FFX_RENDER_ALIGN`, e.g. 8) so both
+/// render dimensions are multiples of the alignment.
+fn render_align() -> u32 {
+    std::env::var("VICTORY_FFX_RENDER_ALIGN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&a| a >= 2 && a <= 64)
+        .unwrap_or(1)
+}
+
+fn align_scale(base: f32, output: [u32; 2], align: u32) -> f32 {
+    if align <= 1 || output[0] == 0 || output[1] == 0 {
+        return base;
+    }
+    let mut s = base;
+    for _ in 0..512 {
+        let w = (output[0] as f32 * s) as u32;
+        let h = (output[1] as f32 * s) as u32;
+        if w % align == 0 && h % align == 0 {
+            return s;
+        }
+        let next_w = ((w / align) * align) as f32 / output[0] as f32;
+        let next_h = ((h / align) * align) as f32 / output[1] as f32;
+        let candidate = next_w.min(next_h);
+        let next = if candidate < s {
+            candidate
+        } else {
+            f32::from_bits(s.to_bits().saturating_sub(1))
+        };
+        if next < 0.4 {
+            break;
+        }
+        s = next;
+    }
+    base
+}
+
+fn configured_output() -> [u32; 2] {
+    if let Ok(v) = std::env::var("VICTORY_OUTPUT")
+        && let Some((w, h)) = v.trim().split_once(['x', 'X'])
+        && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+        && w >= 640
+        && h >= 360
+    {
+        return [w, h];
+    }
+    [3840, 2160]
+}
+
+/// A render scale of our own (`VICTORY_FSR_SCALE`, 0.4-1.0), in place of the
+/// preset's: 1920x1080 rendered into a 2560x1440 output is 0.75.
+fn custom_scale() -> Option<f32> {
+    let scale: f32 = std::env::var("VICTORY_FSR_SCALE").ok()?.trim().parse().ok()?;
+    (0.4..=1.0).contains(&scale).then_some(scale)
 }
 
 pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
@@ -122,7 +187,9 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    if preset != FsrPreset::Quality {
+    let scale = preset.effective_scale_for(configured_output());
+    let custom_or_non_quality = preset != FsrPreset::Quality || (scale - (2.0f32 / 3.0)).abs() > 1e-6;
+    if custom_or_non_quality {
         ensure!(
             *field::<10>(image, NATIVE_LOAD)?
                 == [0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08]
@@ -151,12 +218,12 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         0xeb,
         0x0a,
     ];
-    if preset != FsrPreset::Quality {
+    if custom_or_non_quality {
         // The jump makes the native-scale instruction unreachable. Reuse
         // its RIP operand bytes for a private literal, leaving the constants
         // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
-        *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
+        *field::<4>(image, local_scale)? = scale.to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
@@ -165,7 +232,7 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        scale = preset.render_scale(),
+        scale,
         "Selected the PC FSR renderer and profile in the title's image"
     );
     Ok(())

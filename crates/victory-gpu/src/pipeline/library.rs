@@ -333,12 +333,12 @@ fn per_adapter_from(value: Option<&str>) -> bool {
 }
 
 /// The `(library, next)` filenames for `key` in the pipeline cache
-/// directory: one name per adapter and driver, so two adapters (an
-/// integrated one and a discrete one, two cards) keep a library each instead
-/// of replacing the other's file. With `per_adapter` off
+/// directory: one name per adapter, driver, and HWRT mode so `No-RT` and
+/// `VICTORY_HW_RT=1` keep separate pipeline libraries instead of wiping each
+/// other on toggle. With `per_adapter` off
 /// (`VICTORY_LIBRARY_PER_ADAPTER=0`), the shared names of earlier versions,
 /// which every adapter uses.
-fn library_names(per_adapter: bool, key: Option<&AdapterKey>) -> (String, String) {
+fn library_names_with(per_adapter: bool, key: Option<&AdapterKey>, hwrt: bool) -> (String, String) {
     if !per_adapter {
         return (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned());
     }
@@ -347,11 +347,17 @@ fn library_names(per_adapter: bool, key: Option<&AdapterKey>) -> (String, String
         // which may be another adapter's.
         return ("host-pipelines-unknown.bin".to_owned(), "host-pipelines-unknown.next".to_owned());
     };
+    let rt_suffix = if hwrt { "-hwrt" } else { "" };
     let stem = match key.index {
-        Some(index) => format!("host-pipelines-{:04x}-{:04x}-{:016x}-{index}", key.vendor, key.device, key.driver),
-        None => format!("host-pipelines-{:04x}-{:04x}-{:016x}", key.vendor, key.device, key.driver),
+        Some(index) => format!("host-pipelines-{:04x}-{:04x}-{:016x}-{index}{rt_suffix}", key.vendor, key.device, key.driver),
+        None => format!("host-pipelines-{:04x}-{:04x}-{:016x}{rt_suffix}", key.vendor, key.device, key.driver),
     };
     (format!("{stem}.bin"), format!("{stem}.next"))
+}
+
+#[cfg(test)]
+fn library_names(per_adapter: bool, key: Option<&AdapterKey>) -> (String, String) {
+    library_names_with(per_adapter, key, false)
 }
 
 /// The key of the adapter the host device is on: vendor, device, the driver's
@@ -396,7 +402,9 @@ fn adapter_index(vendor: u32, device: u32, luid: &LUID) -> Option<u32> {
 
 fn active_names() -> &'static (String, String) {
     static NAMES: OnceLock<(String, String)> = OnceLock::new();
-    NAMES.get_or_init(|| library_names(per_adapter(), current_adapter_key().as_ref()))
+    NAMES.get_or_init(|| {
+        library_names_with(per_adapter(), current_adapter_key().as_ref(), victory_shader::emit::hw_rt())
+    })
 }
 
 /// Whether a per-adapter run must leave the shared library of earlier
