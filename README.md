@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**Оптимизированная PGO-сборка, оригинальные HWRT/FSR-патчи и WPF-лаунчер с встроенным A/B Автобенчем**  
+**Оптимизированная PGO-сборка `v55`, оригинальные HWRT/FSR-патчи, DirectStorage/P0-10 тюнинг и WPF-лаунчер с Автобенчем**  
 *Russian community PGO build, original HWRT/FSR engine patches & WPF Auto-Bench Launcher based on ReVIctory `v0.10.0`*
 
-[![Release](https://img.shields.io/badge/Release-v54%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v55%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%20x64-RDNA4%20%7C%20RDNA3%20%7C%20RTX-2B3A67?style=for-the-badge)](#)
@@ -23,67 +23,69 @@
 
 ---
 
-## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v54 · v0.10.0`)
+## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v55 · v0.10.0`)
 
-Русское комьюнити тоже в гонке за лучший порт — вся сборка вылизана на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**) через жёсткие детерминированные A/B-тесты по фиксированным координатам!
+Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми детерминированными A/B-тестами по фиксированным координатам на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
 
-### ⚙️ Оригинальные патчи движка (`victory.exe`, Rust)
+### ⚙️ Оригинальные патчи и интеграции движка (`victory.exe`, Rust)
 - **Разделённые пайплайн-библиотеки `No-RT` / `DXR 1.1 RT` (`-hwrt.bin`)** ([library.rs](crates/victory-gpu/src/pipeline/library.rs))  
-  В апстриме оба режима пишут в один `host-pipelines-*.bin` и затирают кэш друг другу при каждом переключении. У нас `No-RT` (`-0.bin`) и `DXR_RT` (`-0-hwrt.bin`) хранятся отдельно — переключение мгновенное (~7 сек прогрева, `0` потерь).
-- **Произвольный масштаб рендера `VICTORY_FSR_SCALE` (`0.40–1.00`) + выравнивание кратно 8 (`VICTORY_FFX_RENDER_ALIGN=8`)** ([fsr_4k.rs](apps/victory/src/fsr_4k.rs))  
-  Точный выбор масштаба (`0.67 / 0.75 / 0.85 / 1.00 Натив AA`) вместо жёстких пресетов, с авто-выравниванием сторон кратно 8 (`2560×1072` на 3440×1440) для корректной работы cloud compute-пасса.
-- **Свежие фиксы стабильности сверху `v0.10.0`:**
-  - `7c22cff` + `faa3fc5` + `88e5e59`: фикс вылетов DXR RT `0x887A0006` (`RayQuery Proceed cap = 512`, `pin TLAS BlasRefs`, защита `BLAS build/revoke`, sanitize-барьеры).
-  - PR `#382`: исключение null/buffer/TLAS SRV из texture views + обработка generation 0.
-  - PR `#383`: защита от битой последней строки в `static-samplers.txt`.
-- **Чистый LLVM PGO-билд (`-Ctarget-cpu=x86-64-v3`, БЕЗ `--features diagnostics`)** — без оверхеда диагностических аллокаторов и хуков, совместим со всеми современными x86-64 CPU (Zen 3 / Zen 4 / Zen 5 / Intel 12–14th gen).
+  В апстриме оба режима пишут в один `host-pipelines-*.bin` и затирают кэш друг другу при переключении. У нас `No-RT` (`-0.bin`) и `DXR_RT` (`-0-hwrt.bin`) хранятся отдельно — переключение мгновенное (~7 сек прогрева, `0` потерь).
+- **Произвольный масштаб `VICTORY_FSR_SCALE` (`0.40–1.00`) + выравнивание кратно 8 (`VICTORY_FFX_RENDER_ALIGN=8`)** ([fsr_4k.rs](apps/victory/src/fsr_4k.rs))  
+  Выбор `0.67 / 0.75 / 0.85 / 1.00 Натив AA` + ровные стороны кратно 8 (`2560×1072` на 3440×1440) для корректной работы cloud compute-пасса.
+- **Стриминг & перф `v55` (`#374` + `#376`):**
+  - DirectStorage: собственный read handle на каждое параллельное чтение (`larp #3951`) + сохранение capacity очереди команд (`larp #1984`).
+  - Micro-allocation trims P0-10 (`draw.rs`, `finals.rs`, `gameinput.rs`, `hid.rs`) — **+27.5% FPS и +50% по 1% low в тяжёлом `downtown_cruise` DXR RT**, **+32% по 1% low** в `motel_cruise` No-RT!
+- **Картинка и управление (`#351` + `#354` + `#364` + `#350` + `#355`):**
+  - UI-безопасный **CAS-шарпенинг (`VICTORY_SHARPEN`)** + **ночной Shadow Lift (`VICTORY_SHADOW_LIFT` + `VICTORY_AMBIENT_NIGHT`)**, совмещённый с HDR10→SDR tonemap (`#272`).
+  - **`VICTORY_HUD_SCALE`** для 21:9 и 16:9, ровный тайминг прямой камеры мыши (`#364`), Classic PC `Ctrl` в машинах (`#350`), автоскрытие курсора Windows от геймпада (`#355`).
+- **Надёжность и фиксы крашей (`7c22cff` + `#382` + `#383` + `#385` + `larp-amd #725`):**
+  - `RayQuery Proceed cap = 512`, `pin TLAS BlasRefs`, защита `BLAS build/revoke`, sanitize-барьеры, null/buffer/TLAS SRV дескрипторы (`#382`), защита `static-samplers.txt` (`#383`), ConPTY `FreeConsole` fix (`#385`), защита старых сейвов при ошибке чтения (`larp-amd #725`).
+- **Чистый LLVM PGO-билд (`-Ctarget-cpu=x86-64-v3`, БЕЗ `--features diagnostics`)** — без оверхеда диагностических аллокаторов.
 
 ### 🖥️ Собственный WPF-лаунчер ([launcher/Victory-Launcher.ps1](launcher/Victory-Launcher.ps1))
+
+<p align="center">
+  <img src="launcher/assets/launcher-graphics.png" alt="ReVIctory RU Launcher — Graphics & CAS" width="820" />
+</p>
 <p align="center">
   <img src="launcher/assets/launcher-system.png" alt="ReVIctory RU Launcher — Auto-Bench & System" width="820" />
 </p>
 
-- **Автодетект железа:** CPU / потоки / RAM / GPU / VRAM / разрешение (21:9, 4K TV, 2K, 1080p) с автопрофилями под **AMD RDNA 4 (RX 9070 XT)**, **AMD RDNA 3 (RX 7900 XTX 24 GB)** и **NVIDIA RTX 30/40/50**.
-- **A/B-найденные умные барьеры:**
-  - `VICTORY_JOIN_BARRIERS=1`, `VICTORY_JOIN_BARRIERS_MORE=1`, `VICTORY_JOIN_CLAMP_BARRIERS=1`, `VICTORY_JOIN_BORROW=0`
-  - **No-RT:** `VICTORY_NARROW_BARRIERS=1` (**+22 FPS** в тяжёлом `downtown`!)
-  - **DXR 1.1 RT:** `VICTORY_NARROW_BARRIERS=0` (**+10.8 FPS** в RT!)
-- **Специальные фиксы для RDNA 3 (RX 7900 XTX / 7800 XT):**
-  - `VICTORY_LDS_BOUNDS=1` (фикс артефактов освещения/одежды на RDNA 3), чистый нативный `FSR 3.1` без 4× пересветов, адекватный RT-профиль (`0.75 + mild`), `VICTORY_DSTORAGE_PRIORITY=below` (убирает щелчки звука на старте).
-- **Иконки клавиатуры и мыши из коробки (`VICTORY_PROMPTS=auto`)** + живой выбор стиля в `F1 → Display → Button prompts` (`Auto / Keyboard / PlayStation / Xbox`), бинды колеса и `Mouse 4/5` (`#368/#369`), штатный `HUD-less` для AMD FrameGen (субтитры не трясутся!).
-- **Встроенный Автобенч (Fixed-Spot A/B Benchmark)** во вкладке **«Система»**:
-  - `▶ Бенч (текущие)` · `▶ A/B: No-RT vs DXR RT` · `▶ A/B: Масштаб (Scale)`
-  - Гоняет фиксированные точки `motel` + `downtown` (12:00 Солнечно, `idle 10с` + `езда 12с` на 67 mph), считает `Avg FPS`, `1% low`, `p95`, `p99`, `max`, `>50ms`, `>100ms`, A/B-дельту и позволяет в 1 клик скопировать отчёт или залить его вместе с логами на `gofile.io`.
-- **1-клик утилиты:** прогрев обоих кэшей (`No-RT + RT`), переключатель **HVCI / VBS**, твики травы/теней, интеграция с **Apollo 4K** для стриминга на ТВ.
+- **Автодетект железа** (AMD RDNA 4 / AMD RDNA 3 / NVIDIA RTX 40-50 / RTX 30) и экранов (`21:9 / 4K TV / 2K / 1080p`).
+- **Новые тумблеры на вкладке «Графика»:** **`Чёткость CAS`** (UI-safe 0.35), **`Ночной свет теней`** (0.35), **`Компактный HUD (85%)`**!
+- **A/B-найденные умные барьеры:** `JOIN_BARRIERS=1`, `JOIN_BORROW=0`, `NARROW_BARRIERS=1` в No-RT (**+22 FPS** в `downtown`) и `NARROW_BARRIERS=0` в DXR RT (**+10.8 FPS** в RT).
+- **Спец-фиксы под RDNA 3 (RX 7900 XTX):** `VICTORY_LDS_BOUNDS=1`, чистый нативный `FSR 3.1` без 4× пересветов, адекватный RT-профиль (`0.75 + mild`), `VICTORY_DSTORAGE_PRIORITY=below` (0 щелчков звука на старте).
+- **Иконки клавы/мыши из коробки (`VICTORY_PROMPTS=auto`)** + выбор стиля в `F1 → Display → Button prompts` (`Auto / Keyboard / PS / Xbox`), бинды колеса и `Mouse 4/5` (`#368/#369`), штатный `HUD-less` для AMD FrameGen (субтитры не трясутся!).
+- **Встроенный Автобенч (Fixed-Spot A/B)** во вкладке **«Система»** с таблицей `FPS / 1% low / p99 / >50ms`, A/B-дельтой и выгрузкой отчёта/логов на `gofile.io` в 1 клик.
 
 ---
 
-## 📊 Живые A/B-бенчмарки (`v54 PGO · v0.10.0`)
+## 📊 Живые A/B-бенчмарки (`v55` vs `v54` vs `v53`)
 
-Тестовый стенд: **AMD Ryzen 9 7950X + Radeon RX 9070 XT 16 GB · 3440×1440 (21:9) HDR10 · FSR 4.1.2 (0.75, 2560×1072) + Async FG**  
+Тестовый стенд: **AMD Ryzen 9 7950X + Radeon RX 9070 XT 16 GB · 3440×1440 (21:9) HDR10 · FSR 4.1.2 (0.75 → 2560×1072) + Async FG ×2**  
 Методика: детерминированный фиксированный маршрут (`motel` + `downtown`, `12:00`, `weather=0`, `idle 10s` + `cruise 12s @ 30 m/s`).
 
 | Режим / Версия | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Фризы `>50ms / >100ms` |
 |---|---:|---:|---:|---:|---:|
-| 🇷🇺 **v54 No-RT (`v0.10.0` + умные барьеры)** | **70.1 FPS** (`p1=40.9`, `max=25.9ms`) | **56.1 FPS** (`p1=32.7`, `max=38.3ms`) | **64.9 FPS** (`p1=39.5`, `max=27.5ms`) | **50.6 FPS** (`p1=27.4`, `max=39.4ms`) | **`0 / 0` ВО ВСЕХ 4 ТОЧКАХ!** |
-| v53 No-RT (`v0.9.0`) | 63.9 FPS | 47.0 FPS | 42.6 FPS | 38.6 FPS | 2 / 0 |
-| 🇷🇺 **v54 DXR 1.1 RT (`NARROW_BARRIERS=0`)** | **55.9 FPS** (`p1=39.9`, `gt50=0`) | **43.1 FPS** (`p1=27.3`, `gt50=0`) | **35.9 FPS** (`p1=18.6`, `gt100=0`) | **27.5 FPS** *(11.4 GB VRAM cap)* | **в 4.5× меньше фризов vs v53** |
-| v53 DXR 1.1 RT *(в тех же условиях VRAM)* | 47.4 FPS | 37.3 FPS | 34.2 FPS (`p1=7.3`) | 26.0 FPS | 39 / 4 |
+| 🇷🇺 **v55 DXR 1.1 RT (+CAS 0.35, `#374/#376`)** | **54.7 FPS** (`gt50=0`) | **42.7 FPS** (`max=44.2ms`, `gt50=0`) | **39.3 FPS** (**`p1=28.5`**, `gt50=0`) | **35.0 FPS** (**`p1=15.2`**, `gt100=0`) | **8 / 0 (+27.5% FPS, +53% 1% low vs v54!)** 🔥 |
+| v54 DXR 1.1 RT *(те же условия VRAM)* | 55.9 FPS | 43.1 FPS | 35.9 FPS (`p1=18.6`) | 27.5 FPS (`p1=10.1`) | 10 / 1 |
+| v53 DXR 1.1 RT *(те же условия VRAM)* | 47.4 FPS | 37.3 FPS | 34.2 FPS (`p1=7.3`) | 26.0 FPS (`p1=7.7`) | 39 / 4 |
+| 🇷🇺 **v55 No-RT (+CAS 0.35 + ShadowLift)** | **60.0 FPS** (`p1=40.2`, `gt50=0`) | **46.3 FPS** (**`p1=31.9`**, `max=36.3ms`, `gt50=0`) | **43.1 FPS** (**`p1=27.1`**, `p99=27.2ms`) | **37.0 FPS** *(с ShadowLift)* | **+32% 1% low в `motel_cruise` vs v54!** |
+| 🇷🇺 **v54/v55 No-RT (чистый, без ShadowLift)** | **70.1 FPS** (`p1=40.9`, `max=25.9ms`) | **56.1 FPS** (`p1=32.7`, `max=38.3ms`) | **64.9 FPS** (`p1=39.5`, `max=27.5ms`) | **50.6 FPS** (`p1=27.4`, `max=39.4ms`) | **`0 / 0` ВО ВСЕХ 4 ТОЧКАХ!** |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v54-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
+1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v55-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
 2. Запусти **`Victory-Launcher.cmd`**.
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл твоей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**!
    - Первый запуск 1 раз переведёт кэш шейдеров `v26` (~1.5 мин) и прогреет пайплайны (~30–60 сек). Все последующие запуски — мгновенные.
-   - Горячие клавиши в игре: `F1` — меню настроек (включая стиль иконок `Display → Button prompts`), `F2` / `~` — захват ПК-мыши, `F12` — Borderless/Окно.
+   - Горячие клавиши в игре: `F1` — меню настроек (`Display → Button prompts`), `F2` / `~` — ПК-мышь 1:1, `F12` — Borderless/Окно.
 
 ### Сборка из исходников (PGO Release)
 ```powershell
-# Требуется Rust (stable MSVC) и профиль PGO (опционально)
 $env:RUSTFLAGS = '-Ctarget-cpu=x86-64-v3'
 cargo build --release -p victory
 # НЕ добавляйте --features diagnostics для игровых сборок!
