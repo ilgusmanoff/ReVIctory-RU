@@ -32,9 +32,9 @@ jobs:
       - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle)
         run: |
           cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle
-      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Drawn/Samplers)
+      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Drawn/Samplers)
         run: |
-          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: --test-threads=1
+          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: async_sched vrr async_compute --test-threads=1
       - name: Loader unit tests (Resolution, Freeze, HUD scale)
         run: |
           cargo test -p victory-loader --lib --locked -- resolution:: freeze::

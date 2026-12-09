@@ -20,6 +20,10 @@ pub mod achieve;
 pub mod antilag;
 #[cfg(windows)]
 mod ambient;
+/// Our stand-in compute work on the async compute queue
+/// (`VICTORY_ASYNC_COMPUTE=1`), beside the drawing queue.
+#[cfg(windows)]
+mod async_compute;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
@@ -92,6 +96,9 @@ mod live;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
+/// VRR-aware pacing (`VICTORY_VRR`): whether the fixed frame ticks or the
+/// waitable present paces the run ([`crate::frame`], [`crate::host`]).
+pub mod pacing;
 #[cfg(windows)]
 pub mod phone_screen;
 pub mod pipeline;

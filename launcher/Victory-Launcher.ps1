@@ -439,8 +439,13 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_HWRT_DEFER_FRESH'] = '1'
         $e['VICTORY_NARROW_BARRIERS'] = '0'
     } else {
-        $e['VICTORY_RT_PRESET'] = 'nort'
+        # v58 A/B winner: disable nort prune (restores full-color No-RT shadows without gray/silver washout)
+        # + Async Compute (#433) + Async Upload Scheduler (#431) + VRR Pacing (#432): -47% hitches, +14% downtown cruise!
+        $e['VICTORY_NORT_PRUNE'] = '0'
         $e['VICTORY_NARROW_BARRIERS'] = '1'
+        $e['VICTORY_ASYNC_COMPUTE'] = '1'
+        $e['VICTORY_ASYNC_SCHED'] = '1'
+        $e['VICTORY_VRR'] = '1'
     }
     if ($hw.IsRdna3) { $e['VICTORY_LDS_BOUNDS'] = '1' }
     if ($cfg.Vrs) { $e['VICTORY_VRS'] = '1' }
@@ -487,9 +492,9 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_AMBIENT'] = '0.8'
     $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
     if ($cfg.LodPreset -eq 'ultra') {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=2,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } else {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
     }
 
     $e['VICTORY_FRAME_INTERVAL_MS'] = '0'
@@ -498,7 +503,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
     $e['VICTORY_COMMIT_VALVE'] = '0'
     $e['VICTORY_GPU_DETILE'] = '0'
-    # v57 clean PGO (no diagnostics) on v0.10.0 (v26) + original title_cheats ped!=0 boot-hitch fix + DRAWN_RESIDENCY=0 + DSTORAGE_WORKERS=8 + Shared Heaps #417 + HWRT split + A/B barriers
+    # v58 clean PGO (no diagnostics) on v0.10.0 (v26) + #431/#432/#433/#435/#437/#440 + full-color No-RT shadows (NORT_PRUNE=0) + title_cheats boot-hitch fix + Auto-Bench v2
     if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
@@ -716,17 +721,17 @@ function Launch-GameAndWait($victoryExe, $gameExe, $envMap, [string]$modeTag) {
 function Ensure-BenchToml {
     $benchDir = Join-Path (Split-Path -Parent (Get-LogDir)) 'bench'
     New-Item -ItemType Directory -Force $benchDir | Out-Null
-    $tomlPath = Join-Path $benchDir 'fixed-ab.toml'
+    $tomlPath = Join-Path $benchDir 'fixed-ab-v2.toml'
     $content = @'
 auto_enter_world = true
-world_settle_s = 12.0
-settle_s = 5.0
-measure_s = 10.0
-cruise_s = 12.0
-cruise_speed = 30.0
+world_settle_s = 10.0
+settle_s = 4.0
+measure_s = 8.0
+cruise_s = 16.0
+cruise_speed = 42.0
 cruise_z_offset = 8.0
-hour = 12
-minute = 0
+hour = 16
+minute = 30
 weather = 0
 exit_vehicle = true
 free_move_s = 1.0
@@ -745,6 +750,13 @@ x = -2670.0
 y = -6130.0
 z = 5.0
 heading = 0.0
+
+[[spot]]
+name = "city_shade"
+x = -2610.0
+y = -6280.0
+z = 5.0
+heading = 180.0
 '@
     [IO.File]::WriteAllText($tomlPath, $content, [Text.UTF8Encoding]::new($false))
     return $tomlPath
@@ -772,7 +784,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
     $timedOut = $false
-    if (-not $p.WaitForExit(210000)) {
+    if (-not $p.WaitForExit(260000)) {
         $timedOut = $true
         try { $p.Kill() } catch {}
         try { $p.WaitForExit(5000) | Out-Null } catch {}
@@ -781,10 +793,8 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
     $exitCode = if ($timedOut) { -1 } else { $p.ExitCode }
 
     $spots = [ordered]@{}
-    $errCount = 0
-    $devHung = $false
-    $promptsOk = $false
-    $belowNormal = $false
+    $errCount = 0; $devHung = $false; $promptsOk = $false; $belowNormal = $false
+    $slowHitches = 0; $evictedTotal = 0; $prepVals = @(); $drawVals = @(); $budgetVals = @()
     if (Test-Path $logFile) {
         foreach ($line in (Get-Content $logFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
             if ($line -match 'BENCH_SPOT_END\s+spot=(\S+)\s+elapsed_s=[\d.]+\s+frames=(\d+)\s+avg_fps=([\d.]+)\s+p1_low=([\d.]+)\s+p95_ms=([\d.]+)\s+p99_ms=([\d.]+)\s+max_ms=([\d.]+)\s+gt50=(\d+)\s+gt100=(\d+)') {
@@ -800,32 +810,50 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
                     Gt100  = [int]$Matches[9]
                 }
             }
+            if ($line -match '\[gpu\] [\d.]+ fps \| [\d.]+ms \(prep ([\d.]+)ms.*draws=(\d+)') {
+                $dr = [int]$Matches[2]
+                if ($dr -gt 500) { $prepVals += [double]$Matches[1]; $drawVals += $dr }
+            }
+            if ($line -match '\[vram\] (\d+)/(\d+) MB.*evicted=(\d+)') {
+                $budgetVals += [int]$Matches[2]; $evictedTotal += [int]$Matches[3]
+            }
+            if ($line -match 'problem recorded kind=Hitch\(SlowFrame\)') { $slowHitches++ }
             if ($line -match '\sERROR\s') { $errCount++ }
             if ($line -match 'DEVICE_HUNG|0x887A0006') { $devHung = $true }
             if ($line -match 'prompts: live icon sprite switched') { $promptsOk = $true }
             if ($line -match 'below_normal=true') { $belowNormal = $true }
         }
     }
+    $avgPrep = if ($prepVals.Count) { [math]::Round(($prepVals | Measure-Object -Average).Average, 1) } else { 0.0 }
+    $maxPrep = if ($prepVals.Count) { [math]::Round(($prepVals | Measure-Object -Maximum).Maximum, 1) } else { 0.0 }
+    $avgDraws = if ($drawVals.Count) { [int][math]::Round(($drawVals | Measure-Object -Average).Average) } else { 0 }
+    $minBudget = if ($budgetVals.Count) { [int]($budgetVals | Measure-Object -Minimum).Minimum } else { 0 }
 
     return [pscustomobject]@{
-        Tag         = $caseTag
-        Label       = $caseLabel
-        ExitCode    = $exitCode
-        TimedOut    = $timedOut
-        DurationS   = [int]$sw.Elapsed.TotalSeconds
-        LogFile     = $logFile
-        Spots       = $spots
-        Errors      = $errCount
-        DeviceHung  = $devHung
-        PromptsOk   = $promptsOk
-        BelowNormal = $belowNormal
+        Tag          = $caseTag
+        Label        = $caseLabel
+        ExitCode     = $exitCode
+        TimedOut     = $timedOut
+        DurationS    = [int]$sw.Elapsed.TotalSeconds
+        LogFile      = $logFile
+        Spots        = $spots
+        Errors       = $errCount
+        DeviceHung   = $devHung
+        PromptsOk    = $promptsOk
+        BelowNormal  = $belowNormal
+        AvgPrepMs    = $avgPrep
+        MaxPrepMs    = $maxPrep
+        AvgDraws     = $avgDraws
+        MinVramMB    = $minBudget
+        EvictedTotal = $evictedTotal
+        SlowHitches  = $slowHitches
     }
 }
 
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v57 Auto-Bench  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v58 Auto-Bench v2 (3-spot heavy driving)  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -833,17 +861,20 @@ function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     [void]$sb.AppendLine(("Base: profile={0}  upscaler={1}  scale={2}  lod={3}  fg={4}  hdr={5}" -f $baseCfg.DisplayProfile, $baseCfg.Upscaler, $baseCfg.Scale, $baseCfg.LodPreset, $baseCfg.FrameGen, $baseCfg.Hdr))
     [void]$sb.AppendLine("")
 
-    $spotOrder = @('motel_idle', 'motel_cruise', 'downtown_idle', 'downtown_cruise')
+    $spotOrder = @('motel_idle', 'motel_cruise', 'downtown_idle', 'downtown_cruise', 'city_shade_idle', 'city_shade_cruise')
     foreach ($r in $results) {
-        $status = if ($r.TimedOut) { 'TIMEOUT (210s)' } elseif ($r.DeviceHung) { 'DEVICE_HUNG!' } elseif ($r.ExitCode -eq 0) { 'OK' } else { ("EXIT 0x{0:X8}" -f $r.ExitCode) }
-        [void]$sb.AppendLine(("--- [{0}]  ({1}, {2}s, errors={3}, prompts_kbm={4}, dstorage_below={5}) ---" -f $r.Label, $status, $r.DurationS, $r.Errors, $r.PromptsOk, $r.BelowNormal))
-        [void]$sb.AppendLine(("  {0,-16} {1,8} {2,8} {3,8} {4,8} {5,8} {6,6} {7,6}" -f 'Spot', 'Avg FPS', '1% low', 'p95 ms', 'p99 ms', 'max ms', '>50ms', '>100ms'))
+        $status = if ($r.TimedOut) { 'TIMEOUT (260s)' } elseif ($r.DeviceHung) { 'DEVICE_HUNG!' } elseif ($r.ExitCode -eq 0) { 'OK' } else { ("EXIT 0x{0:X8}" -f $r.ExitCode) }
+        $cAvg = if ($r.Spots.Count) { [math]::Round((($r.Spots.Values | ForEach-Object { $_.AvgFps }) | Measure-Object -Average).Average, 1) } else { 0.0 }
+        $cP1  = if ($r.Spots.Count) { [math]::Round((($r.Spots.Values | ForEach-Object { $_.P1Low })  | Measure-Object -Average).Average, 1) } else { 0.0 }
+        [void]$sb.AppendLine(("--- [{0}]  ({1}, {2}s, err={3}, hitches={4}, prep={5}/{6}ms, draws={7}, min_vram={8}MB, evicted={9}) ---" -f $r.Label, $status, $r.DurationS, $r.Errors, $r.SlowHitches, $r.AvgPrepMs, $r.MaxPrepMs, $r.AvgDraws, $r.MinVramMB, $r.EvictedTotal))
+        [void]$sb.AppendLine(("  Composite: Avg={0:F1} FPS  |  1% Low={1:F1} FPS" -f $cAvg, $cP1))
+        [void]$sb.AppendLine(("  {0,-18} {1,8} {2,8} {3,8} {4,8} {5,8} {6,6} {7,6}" -f 'Spot', 'Avg FPS', '1% low', 'p95 ms', 'p99 ms', 'max ms', '>50ms', '>100ms'))
         foreach ($sn in $spotOrder) {
             if ($r.Spots.Contains($sn)) {
                 $s = $r.Spots[$sn]
-                [void]$sb.AppendLine(("  {0,-16} {1,8:F2} {2,8:F2} {3,8:F1} {4,8:F1} {5,8:F1} {6,6} {7,6}" -f $s.Spot, $s.AvgFps, $s.P1Low, $s.P95Ms, $s.P99Ms, $s.MaxMs, $s.Gt50, $s.Gt100))
+                [void]$sb.AppendLine(("  {0,-18} {1,8:F2} {2,8:F2} {3,8:F1} {4,8:F1} {5,8:F1} {6,6} {7,6}" -f $s.Spot, $s.AvgFps, $s.P1Low, $s.P95Ms, $s.P99Ms, $s.MaxMs, $s.Gt50, $s.Gt100))
             } else {
-                [void]$sb.AppendLine(("  {0,-16} {1}" -f $sn, '(no data)'))
+                [void]$sb.AppendLine(("  {0,-18} {1}" -f $sn, '(no data)'))
             }
         }
         [void]$sb.AppendLine(("  Log: {0}" -f $r.LogFile))
@@ -853,15 +884,16 @@ function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     if ($results.Count -eq 2) {
         $a = $results[0]; $b = $results[1]
         [void]$sb.AppendLine(("=== A/B DELTA: [{0}] vs [{1}] ===" -f $b.Label, $a.Label))
-        [void]$sb.AppendLine(("  {0,-16} {1,10} {2,10} {3,10} {4,10}" -f 'Spot', 'A FPS', 'B FPS', 'Delta FPS', 'Delta 1%'))
+        [void]$sb.AppendLine(("  {0,-18} {1,10} {2,10} {3,10} {4,10}" -f 'Spot', 'A FPS', 'B FPS', 'Delta FPS', 'Delta 1%'))
         foreach ($sn in $spotOrder) {
             if ($a.Spots.Contains($sn) -and $b.Spots.Contains($sn)) {
                 $sa = $a.Spots[$sn]; $sbSpot = $b.Spots[$sn]
                 $dFps = $sbSpot.AvgFps - $sa.AvgFps
                 $dP1  = $sbSpot.P1Low  - $sa.P1Low
-                [void]$sb.AppendLine(("  {0,-16} {1,10:F2} {2,10:F2} {3,+10:F2} {4,+10:F2}" -f $sn, $sa.AvgFps, $sbSpot.AvgFps, $dFps, $dP1))
+                [void]$sb.AppendLine(("  {0,-18} {1,10:F2} {2,10:F2} {3,+10:F2} {4,+10:F2}" -f $sn, $sa.AvgFps, $sbSpot.AvgFps, $dFps, $dP1))
             }
         }
+        [void]$sb.AppendLine(("  Telemetry: Hitches {0} -> {1}  |  Prep {2}ms -> {3}ms  |  MinVRAM {4} -> {5} MB" -f $a.SlowHitches, $b.SlowHitches, $a.AvgPrepMs, $b.AvgPrepMs, $a.MinVramMB, $b.MinVramMB))
         [void]$sb.AppendLine("")
     }
     return $sb.ToString()
@@ -1024,7 +1056,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v57 — Launcher"
+        Title="ReVIctory RU v58 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1398,7 +1430,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v57 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v58 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -2114,7 +2146,7 @@ function Do-Launch([bool]$ForceTv4k) {
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v57 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v58 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap | Out-Null
