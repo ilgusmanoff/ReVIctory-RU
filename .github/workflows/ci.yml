@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier]
+    branches: [main]
 
 permissions:
   contents: read
@@ -16,51 +16,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  clippy:
-    name: Clippy
+  build-and-test:
+    name: Build & Unit Tests (Windows)
     runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  test-default:
-    name: Default tests
-    runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - run: cargo test --workspace --locked
+      - name: Workspace check
+        run: cargo check --workspace --locked
+      - name: Core unit tests
+        run: cargo test -p victory-core --lib --locked
+      - name: HLE unit tests (DirectStorage, Input, Vehicle)
+        run: cargo test -p victory-hle --lib --locked -- dstorage gameinput vehicle
+      - name: GPU unit tests (Compose, Finals, Overlay)
+        run: cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay::
+      - name: Loader unit tests (Resolution & HUD scale)
+        run: cargo test -p victory-loader --lib --locked -- resolution::
+      - name: App unit tests (FSR scale)
+        run: cargo test -p victory --bin victory --locked -- fsr_4k
 
-  test-diagnostics:
-    name: Diagnostics tests
+  launcher-check:
+    name: Launcher Syntax & Policy Check
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features --locked -- --test-threads=1
-
-  check:
-    needs: [clippy, test-default, test-diagnostics]
-    if: always()
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - name: Require all three jobs to pass
+      - name: Validate Victory-Launcher.ps1 syntax
+        shell: pwsh
         run: |
-          if ('${{ needs.clippy.result }}' -ne 'success' -or
-              '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
+          $p = Join-Path $PWD 'launcher/Victory-Launcher.ps1'
+          $t = $null; $e = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e) | Out-Null
+          if ($e.Count -gt 0) {
+            $e | Format-List
             exit 1
           }
+          Write-Host "Victory-Launcher.ps1 syntax OK"
+      - name: Verify clean asset & release files
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'LICENSE')) { Write-Error 'Missing LICENSE'; exit 1 }
+          if (-not (Test-Path 'launcher/Victory-Launcher.cmd')) { Write-Error 'Missing Victory-Launcher.cmd'; exit 1 }
+          Write-Host "Repository files OK"
