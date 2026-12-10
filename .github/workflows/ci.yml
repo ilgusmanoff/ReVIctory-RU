@@ -26,18 +26,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Workspace check
         run: cargo check --workspace --locked
-      - name: Core unit tests
+      - name: Core & DXIL unit tests
         run: |
           cargo test -p victory-core --lib --locked
-      - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle)
+          cargo test -p victory-dxil --lib --locked
+      - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle, XboxBvh)
         run: |
-          cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle
-      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Drawn/Samplers)
+          cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle xboxbvh
+      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Pipelining, Drawn/Samplers)
         run: |
-          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: async_sched vrr async_compute --test-threads=1
-      - name: Loader unit tests (Resolution, Freeze, HUD scale)
+          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: async_sched vrr async_compute host::pipelining:: --test-threads=1
+      - name: Loader unit tests (Resolution, Freeze, NoRT Prune)
         run: |
-          cargo test -p victory-loader --lib --locked -- resolution:: freeze::
+          cargo test -p victory-loader --lib --locked -- resolution:: freeze:: nort_prune::
       - name: App unit tests (FSR scale, Pack, Prompts)
         run: |
           cargo test -p victory --bin victory --locked -- fsr_4k pack prompts

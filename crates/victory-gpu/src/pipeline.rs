@@ -77,6 +77,11 @@ pub(crate) struct Shader {
     /// Whether its draws are watched (`crate::watchdraw`).
     #[cfg(all(windows, feature = "diagnostics"))]
     pub(crate) watched: bool,
+    /// Whether this mesh shader consumes Scarlett 1-D `(n, 0, 0, 0)` terrain/PNTri
+    /// tessellation indirect records (`MST_DS_*` written by `CS_CalcChunkOffsets`),
+    /// which require `indirect_clamp`'s `ONE_DIM` expansion to `(n, 1, 1)`.
+    #[cfg(windows)]
+    pub(crate) mesh_one_dim: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     #[cfg(windows)]
@@ -139,6 +144,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ui_part: crate::framegen::ui_part(stage, bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
                 watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
+                #[cfg(windows)]
+                mesh_one_dim: stage == "mesh" && bytes.windows(7).any(|w| w == b"MST_DS_"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -279,6 +286,7 @@ impl Shader {
             ui_part: self.ui_part,
             #[cfg(feature = "diagnostics")]
             watched: self.watched,
+            mesh_one_dim: self.mesh_one_dim,
             translated: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),

@@ -428,7 +428,8 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
 
     $e['VICTORY_RECOMP'] = '2'
     $e['VICTORY_PORT_CBV'] = '1'
-    $e['VICTORY_SHADER_OPT'] = '255'
+    # v59: omit VICTORY_SHADER_OPT so PR #443 uses its safe DEFAULT (63 + auto SINK on mesh/compute);
+    # 255 enables opt-in DOM_LOADS (128) which caused DXR RT DEVICE_HUNG on v27 RayQuery shaders.
     $e['VICTORY_FAST_MATH'] = '1'
     $e['VICTORY_NATIVE_FP16'] = '1'
     $e['VICTORY_MESH_SPLIT'] = '0'
@@ -475,16 +476,16 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_DSTORAGE_PRIORITY'] = 'below'
     $e['VICTORY_DSTORAGE_WORKER_PRIORITY'] = 'below'
     $e['VICTORY_THIN'] = '1'
-    $e['VICTORY_THIN_THREADS'] = $(if ($is16) { '12' } elseif ($is8) { '8' } else { '4' })
-    $e['VICTORY_THIN_SPLIT'] = $(if ($is16 -or $is8) { '1' } else { '0' })
-    $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16 -or $is8) { '4' } else { '2' })
+    $e['VICTORY_THIN_THREADS'] = $(if ($is16) { '12' } elseif ($is8) { '5' } else { '4' })
+    $e['VICTORY_THIN_SPLIT'] = $(if ($is16) { '1' } else { '0' })
+    $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16) { '4' } else { '2' })
     $e['VICTORY_LAND_THREADS'] = $(if ($is16) { '4' } else { '2' })
     $e['VICTORY_WIDE_SPIN'] = $(if ($is16) { '200' } else { '0' })
     $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '8' } else { '4' })
     $e['VICTORY_LIST_PRIORITY'] = '1'
     if (-not $is16) {
-        $e['VICTORY_PROCESS_PRIORITY'] = 'normal'
-        $e['VICTORY_SUBMIT_PREP_THREADS'] = $(if ($is8) { '3' } else { '2' })
+        $e['VICTORY_PROCESS_PRIORITY'] = $(if ($is8) { 'above_normal' } else { 'normal' })
+        $e['VICTORY_SUBMIT_PREP_THREADS'] = '2'
     }
 
     $e['VICTORY_TEXTURE_NO_WAIT'] = '1'
@@ -503,7 +504,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
     $e['VICTORY_COMMIT_VALVE'] = '0'
     $e['VICTORY_GPU_DETILE'] = '0'
-    # v58 clean PGO (no diagnostics) on v0.10.0 (v26) + #431/#432/#433/#435/#437/#440 + full-color No-RT shadows (NORT_PRUNE=0) + title_cheats boot-hitch fix + Auto-Bench v2
+    # v59 clean PGO (no diagnostics) on v0.10.0 + PR #443 (RDNA4 DXIL v27 + DXC cs_6_6 ambient + NoRT BVH stub + barrier/submit/soft-page opts) + PR #442 (opt-in frame pipeline) + 8-core CPU tune + Auto-Bench v2
     if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
@@ -853,7 +854,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v58 Auto-Bench v2 (3-spot heavy driving)  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v59 Auto-Bench v2 (3-spot heavy driving)  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -1056,7 +1057,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v58 — Launcher"
+        Title="ReVIctory RU v59 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1430,7 +1431,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v58 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v59 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1896,7 +1897,7 @@ function Refresh-CachePillOnly {
             $ui.dotCache.Fill = BrushHex '#00E5C0'
             $ui.pillCache.BorderBrush = BrushHex '#1E4A45'
         } elseif (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0) {
-            $ui.txtCache.Text = "$tag`: Перевод + прогрев v26"
+            $ui.txtCache.Text = "$tag`: Перевод + прогрев v27"
             $ui.txtCache.Foreground = BrushHex '#FFB347'
             $ui.dotCache.Fill = BrushHex '#FFB347'
             $ui.pillCache.BorderBrush = BrushHex '#6B4E24'
@@ -2082,7 +2083,7 @@ function Do-Warm([bool]$BothModes = $false) {
 
         $ciNoRt = Check-Cache $victoryExe $eNoRt
         if (-not $ciNoRt.Checked -or -not $ciNoRt.ShadersFresh -or $ciNoRt.ShadersCount -eq 0) {
-            Set-Busy $true 'Шаг 1/4: Перевод шейдеров No-RT (v26, ~1.5 мин)...'
+            Set-Busy $true 'Шаг 1/4: Перевод шейдеров No-RT (v27, ~1.5 мин)...'
             Run-VictorySync $victoryExe 'shaders' $eNoRt | Out-Null
         }
         Set-Busy $true 'Шаг 2/4: Прогрев пайплайнов No-RT (~1 мин)...'
@@ -2090,24 +2091,24 @@ function Do-Warm([bool]$BothModes = $false) {
 
         $ciRt = Check-Cache $victoryExe $eRt
         if (-not $ciRt.Checked -or -not $ciRt.ShadersFresh -or $ciRt.ShadersCount -eq 0) {
-            Set-Busy $true 'Шаг 3/4: Перевод шейдеров DXR 1.1 RT (v26, ~1.5 мин)...'
+            Set-Busy $true 'Шаг 3/4: Перевод шейдеров DXR 1.1 RT (v27, ~1.5 мин)...'
             Run-VictorySync $victoryExe 'shaders' $eRt | Out-Null
         }
         Set-Busy $true 'Шаг 4/4: Прогрев пайплайнов DXR 1.1 RT (~45 сек)...'
         Invoke-WarmUsed $victoryExe $eRt | Out-Null
 
-        Set-Busy $false 'Оба кэша (No-RT и DXR 1.1 RT, v26) полностью готовы!'
+        Set-Busy $false 'Оба кэша (No-RT и DXR 1.1 RT, v27) полностью готовы!'
     } else {
         $lbl = if ($cfg.HwRt) { 'DXR 1.1 RT' } else { 'No-RT' }
         $envCur = Build-EnvMap $cfg $hw $sp
         $ci = Check-Cache $victoryExe $envCur
         if (-not $ci.Checked -or -not $ci.ShadersFresh -or $ci.ShadersCount -eq 0) {
-            Set-Busy $true "Шаг 1/2: Перевод шейдеров $lbl (v26, ~1.5 мин)..."
+            Set-Busy $true "Шаг 1/2: Перевод шейдеров $lbl (v27, ~1.5 мин)..."
             Run-VictorySync $victoryExe 'shaders' $envCur | Out-Null
         }
         Set-Busy $true "Шаг 2/2: Прогрев пайплайнов ($lbl)..."
         Invoke-WarmUsed $victoryExe $envCur | Out-Null
-        Set-Busy $false "Кэш ($lbl, v26) полностью готов!"
+        Set-Busy $false "Кэш ($lbl, v27) полностью готов!"
     }
     Refresh-Badges
 }
@@ -2146,7 +2147,7 @@ function Do-Launch([bool]$ForceTv4k) {
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v58 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v59 ($modeLabel, v27): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap | Out-Null
