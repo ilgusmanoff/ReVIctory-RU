@@ -6,6 +6,7 @@
 *Russian community PGO build (`v59`): lossless RDNA4 DXIL v27, DXC cs_6_6 wave-op/FP16 ambient, NoRT BVH stub, sharded soft-page table, 8-core CPU tuning & Auto-Bench v2 based on ReVIctory `v0.10.0`*
 
 [![Release](https://img.shields.io/badge/Release-v59%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%20x64-RDNA4%20%7C%20RDNA3%20%7C%20RTX-2B3A67?style=for-the-badge)](#)
@@ -19,7 +20,20 @@
 </div>
 
 > **Legal notice & asset policy / Правовая информация:** This repository contains **no copyrighted game files, proprietary code, encryption keys, assets, or DRM circumvention tools**. You must supply your own lawfully obtained copy of the title. ReVIctory-RU is an independent open-source compatibility & optimization fork distributed under **GPL-3.0** and is not affiliated with, endorsed by, or sponsored by any console manufacturer, game developer, or publisher.  
-> Оригинальный README апстрима сохранён в [launcher/assets/UPSTREAM-README.md](launcher/assets/UPSTREAM-README.md).
+> Upstream original README is preserved at [launcher/assets/UPSTREAM-README.md](launcher/assets/UPSTREAM-README.md).
+
+---
+
+### 🌍 English Overview — Why ReVIctory-RU?
+
+A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero diagnostics overhead) on top of ReVIctory `v0.10.0` with **30+ curated upstream PRs** (including **#443 RDNA4 DXIL v27 + DXC SM 6.6 ambient + NoRT BVH stub**, **#431–#433 Async Compute/Sched/VRR**, **#417 Shared Heaps**) plus **exclusive fixes & tooling**:
+- **Original Boot-Hitch Fix (`crates/victory-hle/src/title_cheats.rs`):** gates the auto-catalog scan on `ped != 0`, eliminating **10× consecutive 110 ms loading-screen freezes → 0 hitches**.
+- **Separate No-RT & DXR 1.1 RT Pipeline Libraries (`-0.bin` / `-0-hwrt.bin`):** instant mode switching without overwriting each other's driver pipeline cache.
+- **Bundled `dxcompiler.dll` + `dxil.dll` in `bin/`:** enables DXC `cs_6_6` wave-op / FP16 ambient shaders out of the box without installing Windows SDK.
+- **Safe `SHADER_OPT=63` DXR RT fix & Full-Color No-RT Shadows (`VICTORY_NORT_PRUNE=0`):** avoids `DOM_LOADS` RayQuery `DEVICE_HUNG` in RT and restores natural No-RT shadow color.
+- **Custom WPF Launcher + Built-in 3-Spot Auto-Bench v2:** hardware auto-detect (RDNA 4 / RDNA 3 / RTX, 8-core & 16-core CPU thread profiles), custom `VICTORY_FSR_SCALE` (`0.40–1.00`, 8-px aligned), CAS sharpen, night shadow lift, and one-click A/B benchmarking.
+
+👉 Download **`ReVIctory-RU-v59-PGO.zip`** from **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)**, extract, and run **`Victory-Launcher.cmd`**.
 
 ---
 
