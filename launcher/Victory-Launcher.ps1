@@ -476,10 +476,10 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_DSTORAGE_PRIORITY'] = 'below'
     $e['VICTORY_DSTORAGE_WORKER_PRIORITY'] = 'below'
     $e['VICTORY_THIN'] = '1'
-    $e['VICTORY_THIN_THREADS'] = $(if ($is16) { '12' } elseif ($is8) { '5' } else { '4' })
-    $e['VICTORY_THIN_SPLIT'] = $(if ($is16) { '1' } else { '0' })
+    $e['VICTORY_THIN_THREADS'] = $(if ($is16) { '12' } elseif ($is8) { '6' } else { '4' })
+    $e['VICTORY_THIN_SPLIT'] = $(if ($is16 -or $is8) { '1' } else { '0' })
     $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16) { '4' } else { '2' })
-    $e['VICTORY_LAND_THREADS'] = $(if ($is16) { '4' } else { '2' })
+    $e['VICTORY_LAND_THREADS'] = $(if ($is16) { '4' } elseif ($is8) { '3' } else { '2' })
     $e['VICTORY_WIDE_SPIN'] = $(if ($is16) { '200' } else { '0' })
     $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '8' } else { '4' })
     $e['VICTORY_LIST_PRIORITY'] = '1'
