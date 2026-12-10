@@ -20,7 +20,7 @@
 //! `VICTORY_SHARED_POOL`).
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -332,31 +332,6 @@ fn create_slab_heap(
     Some(heap)
 }
 
-struct GrowState {
-    in_flight: bool,
-    seq: u64,
-    last_ok: bool,
-}
-
-static GROW: (Mutex<GrowState>, Condvar) = (
-    Mutex::new(GrowState { in_flight: false, seq: 0, last_ok: true }),
-    Condvar::new(),
-);
-
-struct GrowGuard {
-    ok: bool,
-}
-
-impl Drop for GrowGuard {
-    fn drop(&mut self) {
-        let mut g = GROW.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.in_flight = false;
-        g.seq = g.seq.wrapping_add(1);
-        g.last_ok = self.ok;
-        GROW.1.notify_all();
-    }
-}
-
 /// Allocates a persistently mapped write-back (`L0`) UAV-capable shared buffer of
 /// `size` bytes placed inside a resident shared `ID3D12Heap`, returning `None`
 /// if `size` is ineligible or placement fails (caller falls back to committed).
@@ -447,62 +422,35 @@ fn place(
     block_bytes: u64,
     caller: &'static std::panic::Location<'static>,
 ) -> Option<(ID3D12Resource, *mut u8)> {
-    let take_existing = || {
+    // 1. Try reserving slots in an existing slab.
+    let mut reserved: Option<(u64, ID3D12Heap, usize, bool)> = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.slabs.iter_mut().find_map(|slab| {
             slab.bits.take(n).map(|(first, fresh)| (slab.id, slab.heap.clone(), first, fresh))
         })
     };
 
-    // 1. Try reserving slots in an existing slab, coalescing concurrent slab growth
-    //    so N concurrent misses do not allocate N x 64 MiB resident heaps at once.
-    let reserved = loop {
-        if let Some(hit) = take_existing() {
-            break Some(hit);
-        }
+    // 2. If no slab had room, allocate a new resident heap OUTSIDE the lock
+    // (small copies only while theirs stay within their slab budget).
+    if reserved.is_none() {
         if small {
             let for_small = small_slabs_in_pool();
             if !small_growth_allowed(for_small, block_bytes) {
                 return None;
             }
         }
-        let mut grow = GROW.0.lock().unwrap_or_else(|e| e.into_inner());
-        if grow.in_flight {
-            let seen = grow.seq;
-            while grow.in_flight {
-                grow = GROW.1.wait(grow).unwrap_or_else(|e| e.into_inner());
-            }
-            if !grow.last_ok && grow.seq != seen {
-                break None;
-            }
-            drop(grow);
-            continue;
-        }
-        grow.in_flight = true;
-        drop(grow);
-        let mut guard = GrowGuard { ok: false };
-        if let Some(hit) = take_existing() {
-            guard.ok = true;
-            break Some(hit);
-        }
-        if small {
-            let for_small = small_slabs_in_pool();
-            if !small_growth_allowed(for_small, block_bytes) {
-                break None;
-            }
-        }
-        // 2. Allocate a new resident heap OUTSIDE `POOL.lock()`.
-        let Some(heap) = create_slab_heap(&host.device, block_bytes, caller) else {
-            break None;
-        };
+        let heap = create_slab_heap(&host.device, block_bytes, caller)?;
         let total_slots = (block_bytes / SLOT) as usize;
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if small {
             let for_small = pool.slabs.iter().filter(|slab| slab.small).count();
             if !small_growth_allowed(for_small, block_bytes) {
+                // Another thread took the last of its budget while this heap
+                // was made: it is dropped and the caller falls back to a
+                // committed buffer.
                 drop(pool);
                 drop(heap);
-                break None;
+                return None;
             }
         }
         let id = pool.next_id;
@@ -511,10 +459,8 @@ fn place(
         let (first, fresh) = bits.take(n)?;
         let heap_clone = heap.clone();
         pool.slabs.push(Slab { id, heap, bits, bytes: block_bytes, small });
-        drop(pool);
-        guard.ok = true;
-        break Some((id, heap_clone, first, fresh));
-    };
+        reserved = Some((id, heap_clone, first, fresh));
+    }
 
     let (slab_id, heap, first, fresh) = reserved?;
     let desc = D3D12_RESOURCE_DESC {

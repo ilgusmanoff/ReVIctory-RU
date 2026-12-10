@@ -13,7 +13,7 @@ pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-pub(super) const BUFFERS: u32 = 4;
+pub(super) const BUFFERS: u32 = 3;
 
 /// Microseconds spent inside `IDXGISwapChain::Present` since the last meter
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
@@ -357,18 +357,12 @@ impl Meter {
         status: windows::core::HRESULT,
         now: std::time::Instant,
     ) -> bool {
-        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
+        use windows::Win32::Foundation::S_OK;
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
         if status != S_OK {
-            // When explicitly profiling GPU timings while the display is
-            // occluded/asleep, frames still execute on the GPU; advance the
-            // meter so GPU timing and barrier summaries still emit.
-            if status == DXGI_STATUS_OCCLUDED && super::gpu_timings::on() {
-                self.frame_at(hwnd, now);
-            }
             return false;
         }
         self.frame_at(hwnd, now);
@@ -537,7 +531,6 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             super::prep_phase_line(frames);
             late_line(frames);
-            pipelining::line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
@@ -994,14 +987,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        // The bounded frame pipeline ([`pipelining`]): the wait for the
-        // previous frame's deferred present is the title thread's present-side
-        // wait, measured for the pipeline's stats line.
-        let previous_wait = pipelining::on().then(std::time::Instant::now);
         finish_previous(p);
-        if let Some(began) = previous_wait {
-            pipelining::note_present_wait(began.elapsed());
-        }
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -1046,9 +1032,6 @@ impl Host {
         if (p.width, p.height, p.format) != (buffer_width, buffer_height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            // The bounded frame pipeline's slots name fences of an ordering
-            // that is over: forget them (the machine stays armed).
-            pipelining::resize();
             if let Some(fg) = p.framegen.as_mut() {
                 fg.resizing();
             }
@@ -1182,7 +1165,6 @@ impl Host {
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
-                    copy.time_tag("present_compose");
                     let mut pre = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
@@ -1204,7 +1186,7 @@ impl Host {
                         crate::compose::Mode::Compose,
                         plan,
                     ) {
-                        copy.close_eager();
+                        copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
@@ -1266,7 +1248,7 @@ impl Host {
                         crate::compose::Mode::Adjust,
                         plan,
                     ) {
-                        copy.close_eager();
+                        copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record the exposure pass; this frame is not presented");
@@ -1298,7 +1280,6 @@ impl Host {
                 false
             };
             if !composed {
-                copy.time_tag("present_copy");
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -1500,7 +1481,7 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
-            copy.close_eager();
+            copy.close();
             // Decouple `IDXGISwapChain3::Present` onto `victory-send` when
             // presenting ahead (`slot.is_some()`, no synchronous capture/probe,
             // and neither AMD FidelityFX Frame Generation proxy nor NVIDIA
@@ -1554,10 +1535,6 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             if async_present {
-                // The present, its copy and the fence behind them are in the
-                // send stage's order: the frame is committed to be shown.
-                pipelining::note_present();
-                pipelining::presented(frame);
                 return Some(false);
             }
             // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
@@ -1567,19 +1544,11 @@ impl Host {
                 crate::antilag::before_fg_present(&p.swap_chain);
             }
             let mut showing = crate::timeline::span("the host's Present");
-            // The `Present` call itself is the title thread's other wait on
-            // the present side (`VICTORY_FRAME_PIPELINE`).
-            let present_call = pipelining::on().then(std::time::Instant::now);
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
-            if let Some(began) = present_call {
-                pipelining::note_present_wait(began.elapsed());
-            }
             showing.next("the frame meter");
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
             if !presented { return None; }
-            pipelining::note_present();
-            pipelining::presented(frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -1614,9 +1583,6 @@ impl Host {
                 "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
             );
         }
-        // The bounded frame pipeline ([`pipelining`]) stops deciding for the
-        // rest of the process (the presenter and its fences are going).
-        pipelining::teardown("process exit");
         // FSR frame generation retires while the swap chain and its textures
         // are still alive, as at a resize.
         if let Some(fg) = p.framegen.as_mut() {
@@ -1709,7 +1675,7 @@ impl Host {
             // Windows made it.)
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
-            copy.close_eager();
+            copy.close();
             tracing::info!(
                 width,
                 height,

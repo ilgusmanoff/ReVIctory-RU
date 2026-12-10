@@ -461,7 +461,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.barriers(&[barrier]) };
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
     if !new_source && before.is_none() {
@@ -496,21 +496,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .barriers(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .list_for_copy_texture()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .barriers(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
-                .list_for_copy_texture()
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .barriers(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before
@@ -638,21 +636,19 @@ pub(crate) fn twin_copy(
     // copies, as in `alias`.
     unsafe {
         list.list
-            .barriers(&[crate::host::transition(&twin.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
         for &&(from_sub, ref of_written, _, _) in &parts {
             list.list
-                .list_for_copy_texture()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
         }
         list.list
-            .barriers(&[crate::host::transition(&twin.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
         for &&(_, _, to_sub, ref of_read) in &parts {
             list.list
-                .list_for_copy_texture()
                 .CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .barriers(&[crate::host::transition(&twin.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
     }
     list.keep(&twin.buffer);
     if parts.len() == twin.parts.len() {
@@ -1674,7 +1670,7 @@ fn prefill_levels(
     if total as usize > bytes.len() {
         return false;
     }
-    let Some((buffer, data)) = host.later_upload_buffer(total) else {
+    let Some((buffer, data)) = host.upload_buffer(total) else {
         return false;
     };
     // SAFETY: the mapping holds `total` bytes.
@@ -1761,7 +1757,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.list_for_copy_texture().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -1829,7 +1825,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.list_for_copy_texture().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the
@@ -2042,12 +2038,7 @@ impl Staging {
             // (`crate::soft::guard_for_upload`).
             crate::soft::guard_for_upload(start, start + size);
         }
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let guard_on = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
-        if !alone
-            && !(guard_on && crate::watch::refused_as_view(start, start + size))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
-        {
+        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
@@ -2091,10 +2082,11 @@ impl Staging {
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
+        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && guard_on
+            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
@@ -3058,7 +3050,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.later_upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer(total)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

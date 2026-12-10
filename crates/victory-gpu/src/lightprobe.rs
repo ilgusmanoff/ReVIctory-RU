@@ -242,13 +242,12 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
     // SAFETY: an open list with the views' heap set; buffers kept.
     unsafe {
         uav_barrier(l);
-        let s = l.quiet();
-        s.SetComputeRootSignature(&pass.exposure.0);
-        s.SetPipelineState(&pass.exposure.1);
-        s.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-        s.SetComputeRootDescriptorTable(1, average);
-        s.SetComputeRootDescriptorTable(2, before);
-        s.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
+        l.SetComputeRootSignature(&pass.exposure.0);
+        l.SetPipelineState(&pass.exposure.1);
+        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, average);
+        l.SetComputeRootDescriptorTable(2, before);
+        l.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
         let (a, b) = match &stats {
             Some((stats, cells)) => {
                 list.keep(stats);
@@ -257,9 +256,9 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
             }
             None => (pass.ring.GetGPUVirtualAddress(), pass.ring.GetGPUVirtualAddress()),
         };
-        s.SetComputeRootUnorderedAccessView(4, a);
-        s.SetComputeRootUnorderedAccessView(5, b);
-        l.list_for_compute().Dispatch(1, 1, 1);
+        l.SetComputeRootUnorderedAccessView(4, a);
+        l.SetComputeRootUnorderedAccessView(5, b);
+        l.Dispatch(1, 1, 1);
         uav_barrier(l);
     }
     true
@@ -277,14 +276,13 @@ pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, out
     // SAFETY: as in `after_exposure`.
     unsafe {
         uav_barrier(l);
-        let s = l.quiet();
-        s.SetComputeRootSignature(&pass.lux.0);
-        s.SetPipelineState(&pass.lux.1);
-        s.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-        s.SetComputeRootDescriptorTable(1, input);
-        s.SetComputeRootDescriptorTable(2, output);
-        s.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
-        l.list_for_compute().Dispatch(1, 1, 1);
+        l.SetComputeRootSignature(&pass.lux.0);
+        l.SetPipelineState(&pass.lux.1);
+        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, input);
+        l.SetComputeRootDescriptorTable(2, output);
+        l.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
+        l.Dispatch(1, 1, 1);
         uav_barrier(l);
     }
     true
