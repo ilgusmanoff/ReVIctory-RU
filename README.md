@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**Оптимизированная PGO-сборка `v62` — CPU `prep` ускорен в 2 раза (`-52%`!), чистая картинка без квадратов (`v58` ambient + `v26`) + NoRT BVH Stub + PR `#444` + `#441` + умный автопрогрев**  
-*Russian community PGO build (`v62`): 2x faster CPU prep (-52%: 2.52 -> 1.22 ms/1k draws via PR #443 c3/c4 lock-free shadow seqlock, parallel refresh & zero-copy soft-pages), clean artifact-free v58 ambient + v26 geometry, NoRT BVH stub, PR #444 freeze fix, PR #441 fast warm, larp #5132 DSP NaN fix & smart auto-warm based on ReVIctory `v0.10.0`*
+**Оптимизированная PGO-сборка `v63` — Анти-фриз пакет `#451` + `#453` + `#456` + `#464` AVX2 (`0` фризов >100ms в езде, `1.19 ms/1k draws` prep, `HIGH` тени/деревья без багов LOD!)**  
+*Russian community PGO build (`v63`): anti-stutter quad-pack (PR #451 500us prep cancel, #453 per-submission texture serial wait skipping 99.3% unrelated uploads, #456 speculative worker admission limiter, #464 AVX2 WC safe copies), 1.19 ms/1k-draws CPU prep, clean v58 ambient + v26 geometry + stock LOD/HIGH shadows fix based on ReVIctory `v0.10.0`*
 
-[![Release](https://img.shields.io/badge/Release-v62%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v63%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -26,21 +26,37 @@
 
 ### 🌍 English Overview — Why ReVIctory-RU?
 
-A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero diagnostics overhead) on top of ReVIctory `v0.10.0` with **30+ curated upstream PRs** (including **#443 c3/c4 CPU prep acceleration** — cutting heavy-scene `prep` by **-52% (`19.5 → 10.7 ms`, `2.52 → 1.22 ms/1k draws`)** while dropping buggy `c1` `v27` geometry & `c2` DXC 32×32 ambient tile passes! — **#444 2.4–3s freeze fix**, **#441 deduplicated pipeline warming**, **#431–#433 Async Compute/Sched/VRR**, **#417 Shared Heaps**, **larp #5132 DSP NaN fix**) plus **exclusive fixes & tooling**:
+A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero diagnostics overhead) on top of ReVIctory `v0.10.0` with **35+ curated upstream PRs** — including the **Dec 10 anti-stutter quad-pack (`#451` + `#453` + `#456` + `#464` AVX2)**, **#443 c3/c4 CPU prep acceleration** (with buggy `c1` `v27` geometry & `c2` DXC 32×32 ambient tile passes surgically removed!), **#444 2.4–3s freeze fix**, **#441 deduplicated pipeline warming**, **#431–#433 Async Compute/Sched/VRR**, **#417 Shared Heaps**, and **larp #5132 DSP NaN fix** — plus **exclusive fixes & tooling**:
+- **Anti-Stutter Quad-Pack (`#451` + `#453` + `#456` + `#464` AVX2):** bounds speculative prep handoff waits to 500 µs, waits ONLY for the current submission's texture serials (skipping **99.3% / 9,352 of 9,421** unrelated uploads in real A/B!), throttles speculative workers while a submission waits (**-30% `idle`**), and accelerates large WC copies with AVX2 + `vzeroupper` — cutting driving hitches to **`0` frames `>100 ms`** and boosting **`motel_cruise` +57.6% (`28.2 → 44.5 FPS`) / `downtown_cruise` +34.9% (`28.5 → 38.5 FPS`)**!
 - **Original Boot-Hitch Fix (`crates/victory-hle/src/title_cheats.rs`):** gates the auto-catalog scan on `ped != 0`, eliminating **10× consecutive 110 ms loading-screen freezes → 0 hitches**.
 - **Separate No-RT & DXR 1.1 RT Pipeline Libraries (`-0.bin` / `-0-hwrt.bin`):** instant mode switching + **smart `.translator` hash auto-warm** before launch.
-- **2× Faster CPU `prep` + 100% Artifact-Free Geometry (`v26`) & Clean `v58` Ambient (`VICTORY_NORT_PRUNE=0`):** surgically kept PR #443 `c3/c4` CPU/memory/barrier speedups (`lock-free shadow seqlock`, `refresh_each_spawn`, zero-copy `visit_read_all`, sharded `xmem/soft`, NoRT BVH stub) while reverting `c1` (missing wheels/trees) and `c2` (DXC `cs_6_6` 32×32 body tile flashes).
-- **Custom WPF Launcher + Built-in 3-Spot Auto-Bench v2:** hardware auto-detect (RDNA 4 / RDNA 3 / RTX, 8-core & 16-core CPU thread profiles), custom `VICTORY_FSR_SCALE` (`0.40–1.00`, 8-px aligned), CAS sharpen, night shadow lift, and one-click A/B benchmarking.
+- **100% Artifact-Free Visuals (`v58` Ambient + `v26` Geometry + True Stock LOD & HIGH Shadows):** zero missing wheels/trees, zero 32×32 body tiles, full-color No-RT shadows (`VICTORY_NORT_PRUNE=0`), and no hidden `0.85/1.35` LOD pop-out gap.
 
-👉 Download **`ReVIctory-RU-v62-PGO.zip`** from **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)**, extract, and run **`Victory-Launcher.cmd`**.
+👉 Download **`ReVIctory-RU-v63-PGO.zip`** from **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)**, extract, and run **`Victory-Launcher.cmd`**.
 
 ---
 
-## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v62 · v0.10.0`)
+## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v63 · v0.10.0`)
 
-Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми A/B-тестами и визуальным контролем на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
+Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми A/B-тестами и визуальным контролем (`F12`) на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
 
-### 🚀 Главный прорыв `v62` — CPU `prep` в 2 раза быстрее (`-52%`!) при кристально чистой картинке!
+### ⚡ Анти-фриз прорыв `v63` (`#451` + `#453` + `#456` + `#464` AVX2 + фикс HIGH-теней и LOD)
+- **4 свежайших анти-фриз PR из апстрима (10 дек), проверенных прямым A/B против `v62`:**
+  - **PR `#451` (`VICTORY_PREP_PHASE_CANCEL`):** жёсткий лимит `500 мкс` на ожидание спекулятивной подготовки кадра в `prep.rs` (без бесконечного залипания фаз!).
+  - **PR `#453` (`VICTORY_TEXTURE_SERIAL_WAIT`):** при сабмите кадра ждёт заливку **только текстур этого кадра** — в реальном A/B пропустил **9 352 из 9 421 (`99.3%`, 283 МБ!)** чужих фоновых загрузок за `0.0 ms`!
+  - **PR `#456` (`VICTORY_SPECULATIVE_ADMISSION`):** притормаживает спекулятивные воркеры, пока сабмит ждёт CPU → **`idle` упал на `-30%` (`3.07 → 2.14 ms`)**!
+  - **PR `#464` (`VICTORY_COPY_AVX2`):** **AVX2-копирование** больших буферов в write-combined видеопамять с корректным `vzeroupper` на fault-выходе.
+- **Доказанный A/B-эффект (`v62` → `v63`, `fixed-ab-v2.toml`, 3440×1440 `Scale 0.85` `2904×1216`, `HIGH` тени/деревья `=2`, `CAS 0.35`, `Vol=1`, `11.3 ГБ` VRAM):**
+  - **CPU `prep` (`>=6k` draws):** `16.59 ms` → **`10.96 ms`** (`2.28` → **`1.19 ms/1k draws`**, почти в **2 раза быстрее!**)
+  - **`motel_cruise` (`42 м/с`):** `28.2` (`p1=1.3`) → **`44.5 FPS` (`+57.6%`, `p1=27.6`, `gt50=0`, `max=36.8ms`!)**
+  - **`downtown_cruise` (`42 м/с`):** `28.5` (`p1=0.9`) → **`38.5 FPS` (`+34.9%`, `p1=17.2`, `gt100=0`!)**
+  - **`city_shade_cruise` (`16:30`):** `44.7` (`p1=1.9`, `max=3489ms`) → **`47.6 FPS` (`p1=27.0`, `gt50=0`, `max=41.9ms`!)**
+  - **Фризы `>100 ms` в езде:** `12` (до `3.49 с`!) → **`0`** (`SevereFrame`: `27` → **`5`, `-81%`!**)
+- **Фиксы лаунчера (`v63`):**
+  - В дефолтном `LodPreset = off` убраны скрытые `LOD_SCALE=0.85 / SMALL_CULL=1.35` (теперь и `Выкл`, и `Ultra` — честный сток без «дыры» пропадающих деревьев!) и возвращены **HIGH-тени/деревья/импостеры/декали (`=2`)** (тени больше не грузятся в 30 метрах перед капотом!).
+  - Для 8-ядерников (7800X3D) убрано искусственное ограничение `SUBMIT_PREP_THREADS=2`, для 16-ядерников тоже включён `PROCESS_PRIORITY=above_normal`.
+
+### 🚀 База `v62` (быстрый CPU `prep` `#443 c3/c4` + чистый `v58` ambient + `v26` + `#444` + `#441`)
 - **Хирургический отбор PR `#443` по реальным A/B-цифрам:**
   - Вырезаны **ТОЛЬКО** проблемные графические коммиты: `c1` (`v27`, ломал инстансные колёса/деревья) и `c2` (`ambient/` DXC `cs_6_6` 32×32 тайлы, дававшие мелькающие квадраты на теле — `dxcompiler.dll`/`dxil.dll` больше не нужны!).
   - Полностью сохранены и проверены на A/B все CPU/HLE/стриминг-ускорения **`c3/c4`**: `lock-free seqlock` в `shadow.rs`, параллельный `refresh_each_spawn` + `pure_given` в `refresh.rs`, шардированная `xmem/soft.rs` + zero-copy `visit_read_all`, оптимизированный `rec.rs`/`send_stage.rs`/`prep.rs`, `SPLIT_BUFFER_BARRIERS` + `MERGE_PRE_SYNC` и **NoRT `XboxBvhBuilder` HLE-заглушка** (`0` dropped `builder`!).

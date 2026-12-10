@@ -33,9 +33,9 @@ jobs:
       - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle, XboxBvh)
         run: |
           cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle xboxbvh
-      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Pipelining, Watch, Make, Drawn/Samplers)
+      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Pipelining, Watch, Make, Prep, Ahead, Thin, Land, SafeCopy, Drawn/Samplers)
         run: |
-          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: pipeline::make:: watch:: async_sched vrr async_compute host::pipelining:: --test-threads=1
+          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: pipeline::make:: watch:: async_sched vrr async_compute host::pipelining:: host::prep:: texture::ahead:: list::thin:: land:: safecopy:: --test-threads=1
       - name: Loader unit tests (Resolution, Freeze, NoRT Prune)
         run: |
           cargo test -p victory-loader --lib --locked -- resolution:: freeze:: nort_prune::

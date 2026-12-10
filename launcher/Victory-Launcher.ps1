@@ -487,7 +487,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_PROCESS_PRIORITY'] = 'above_normal'
     } else {
         $e['VICTORY_PROCESS_PRIORITY'] = $(if ($is8) { 'above_normal' } else { 'normal' })
-        $e['VICTORY_SUBMIT_PREP_THREADS'] = '2'
+        if (-not $is8) { $e['VICTORY_SUBMIT_PREP_THREADS'] = '2' }
     }
 
     $e['VICTORY_TEXTURE_NO_WAIT'] = '1'
@@ -506,7 +506,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
     $e['VICTORY_COMMIT_VALVE'] = '0'
     $e['VICTORY_GPU_DETILE'] = '0'
-    # v62 clean PGO (no diagnostics) on v0.10.0: fast CPU prep from PR #443 c3/c4 (-52% prep: 2.52 -> 1.22 ms/1k draws, lock-free shadow seqlock + parallel refresh + zero-copy soft-pages + NoRT BVH stub) + clean v58 ambient (0 tile artifacts, no dxcompiler.dll) + v26 geometry + PR #444 (2.4-3s freeze fix) + PR #441 (fast warm) + larp #5132 DSP NaN fix + smart auto-warm + 8-core CPU tune
+    # v63 clean PGO (no diagnostics) on v0.10.0: PR #451 (500us prep phase cancel) + #453 (per-submission texture serial wait, 99.3% irrelevant uploads skipped) + #456 (speculative worker admission limiter) + #464 (AVX2 WC safe copies) + #443 c3/c4 fast CPU prep + clean v58 ambient + v26 geometry + #444/#441/larp #5132 + smart auto-warm + stock LOD fix
     if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
@@ -595,11 +595,12 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
 
     switch ($cfg.LodPreset) {
         'ultra' { }
+        'off'   { }
         'mild'  { $e['VICTORY_LOD_SCALE'] = '0.65'; $e['VICTORY_SMALL_CULL'] = '1.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.25' }
         'city'  { $e['VICTORY_LOD_SCALE'] = '0.50'; $e['VICTORY_SMALL_CULL'] = '2.0'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.4' }
         'hydra' { $e['VICTORY_LOD_SCALE'] = '0.35'; $e['VICTORY_SMALL_CULL'] = '2.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.5' }
         'low'   { $e['VICTORY_LOD_SCALE'] = '0.25'; $e['VICTORY_SMALL_CULL'] = '3.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.6' }
-        default { $e['VICTORY_LOD_SCALE'] = '0.85'; $e['VICTORY_SMALL_CULL'] = '1.35' }
+        default { }
     }
 
     if ($hw.VramGb -le 13) {
@@ -884,7 +885,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v62 Auto-Bench v2 (3-spot heavy driving)  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v63 Auto-Bench v2 (3-spot heavy driving)  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -1087,7 +1088,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v62 — Launcher"
+        Title="ReVIctory RU v63 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1461,7 +1462,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v62 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v63 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -2182,7 +2183,7 @@ function Do-Launch([bool]$ForceTv4k) {
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v62 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v63 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
