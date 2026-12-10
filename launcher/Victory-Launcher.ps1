@@ -506,7 +506,10 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
     $e['VICTORY_COMMIT_VALVE'] = '0'
     $e['VICTORY_GPU_DETILE'] = '0'
-    # v63 clean PGO (no diagnostics) on v0.10.0: PR #451 (500us prep phase cancel) + #453 (per-submission texture serial wait, 99.3% irrelevant uploads skipped) + #456 (speculative worker admission limiter) + #464 (AVX2 WC safe copies) + #443 c3/c4 fast CPU prep + clean v58 ambient + v26 geometry + #444/#441/larp #5132 + smart auto-warm + stock LOD fix
+    # v63 clean PGO (no diagnostics) on v0.10.0: PR #453 (per-submission texture serial wait, 99.4% irrelevant uploads skipped) + #464 (AVX2 WC safe copies) + #443 c3/c4 fast CPU prep + clean v58 ambient + v26 geometry + #444/#441/larp #5132 + smart auto-warm + stock LOD fix
+    # Disable #456 (speculative admission) & #451 (500us prep cancel) — live logs proved they throttled thin (0.6->3.5ms) and prep (1.11->1.20ms/1kD)
+    $e['VICTORY_SPECULATIVE_ADMISSION'] = '0'
+    $e['VICTORY_PREP_PHASE_CANCEL'] = '0'
     if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
