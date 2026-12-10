@@ -663,11 +663,11 @@ function Apply-EnvToPsi($psi, $envMap) {
 
 function Check-Cache($victoryExe, $envMap) {
     if (Get-Process -Name 'victory' -ErrorAction SilentlyContinue) {
-        return [pscustomobject]@{ Checked = $false; ShadersFresh = $true; ShadersCount = 0; UsedMissing = 0; Error = 'Игра запущена' }
+        return [pscustomobject]@{ Checked = $false; ShadersFresh = $true; ShadersCount = 0; UsedMissing = 0; LibraryStale = $false; Error = 'Игра запущена' }
     }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo($victoryExe, 'warm --check')
-        $psi.WorkingDirectory = $ScriptDir
+        $psi.WorkingDirectory = (Split-Path -Parent $victoryExe)
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
@@ -678,16 +678,43 @@ function Check-Cache($victoryExe, $envMap) {
         $out = $p.StandardOutput.ReadToEnd()
         $p.WaitForExit(30000) | Out-Null
         if ($out -match 'CACHE_STATUS\s+shaders_fresh=(\d+)\s+shaders_any=\d+\s+shaders_count=(\d+)\s+used_total=\d+\s+used_missing=(\d+)') {
+            $shadersFresh = ($Matches[1] -eq '1')
+            $shadersCount = [int]$Matches[2]
+            $usedMissing  = [int]$Matches[3]
+            $libStale = $false
+            try {
+                $cacheRoot = Join-Path $env:LOCALAPPDATA 'revictory\cache'
+                $pipeDir   = Join-Path $cacheRoot 'pipelines'
+                $isRt      = ($envMap['VICTORY_HW_RT'] -eq '1')
+                $libFiles  = @(Get-ChildItem $pipeDir -Filter 'host-pipelines-*.bin' -ErrorAction SilentlyContinue | Where-Object {
+                    $n = $_.Name
+                    if ($n -like '*-delta.bin' -or $n -eq 'host-pipelines.bin') { return $false }
+                    if ($isRt) { return ($n -like '*-hwrt.bin') } else { return ($n -notlike '*-hwrt*') }
+                } | Sort-Object LastWriteTimeUtc -Descending)
+                $libFile = $libFiles | Select-Object -First 1
+                if (-not $libFile -or $libFile.Length -lt 102400) {
+                    $libStale = $true
+                } else {
+                    $lbFile = Join-Path $cacheRoot 'shaders\last-build.txt'
+                    $trFile = [IO.Path]::ChangeExtension($libFile.FullName, '.translator')
+                    if ((Test-Path $lbFile) -and (Test-Path $trFile)) {
+                        $lbHash = ((Get-Content $lbFile -Raw).Trim() -split '\s+')[0]
+                        $trHash = (Get-Content $trFile -Raw).Trim()
+                        if ($lbHash -and $trHash -and $lbHash -ne $trHash) { $libStale = $true }
+                    }
+                }
+            } catch {}
             return [pscustomobject]@{
                 Checked = $true
-                ShadersFresh = ($Matches[1] -eq '1')
-                ShadersCount = [int]$Matches[2]
-                UsedMissing = [int]$Matches[3]
+                ShadersFresh = $shadersFresh
+                ShadersCount = $shadersCount
+                UsedMissing = $usedMissing
+                LibraryStale = $libStale
                 Error = ''
             }
         }
     } catch {}
-    return [pscustomobject]@{ Checked = $false; ShadersFresh = $false; ShadersCount = 0; UsedMissing = 0; Error = 'Прогрев при запуске' }
+    return [pscustomobject]@{ Checked = $false; ShadersFresh = $false; ShadersCount = 0; UsedMissing = 0; LibraryStale = $false; Error = 'Прогрев при запуске' }
 }
 
 function Run-VictorySync($victoryExe, [string]$arguments, $envMap) {
@@ -701,11 +728,12 @@ function Run-VictorySync($victoryExe, [string]$arguments, $envMap) {
     return $p.ExitCode
 }
 
-function Invoke-WarmUsed($victoryExe, $envMap) {
+function Invoke-WarmUsed($victoryExe, $envMap, [switch]$Again) {
     $w = @{}
     foreach ($k in $envMap.Keys) { $w[$k] = $envMap[$k] }
     $w['VICTORY_WARM_LIBRARY'] = '1'
-    return (Run-VictorySync $victoryExe 'warm --used' $w)
+    $argsStr = if ($Again) { 'warm --used --again' } else { 'warm --used' }
+    return (Run-VictorySync $victoryExe $argsStr $w)
 }
 
 function Launch-GameAndWait($victoryExe, $gameExe, $envMap, [string]$modeTag) {
@@ -1891,13 +1919,18 @@ function Refresh-CachePillOnly {
     $envMap = Build-EnvMap $cfg $hw (Is-BgVramRunning)
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked) {
-        if ($ci.ShadersFresh -and $ci.ShadersCount -gt 0 -and $ci.UsedMissing -eq 0) {
+        if ($ci.ShadersFresh -and $ci.ShadersCount -gt 0 -and $ci.UsedMissing -eq 0 -and -not $ci.LibraryStale) {
             $ui.txtCache.Text = "$tag`: Готов ✓ ($($ci.ShadersCount))"
             $ui.txtCache.Foreground = BrushHex '#00F0C8'
             $ui.dotCache.Fill = BrushHex '#00E5C0'
             $ui.pillCache.BorderBrush = BrushHex '#1E4A45'
         } elseif (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0) {
             $ui.txtCache.Text = "$tag`: Перевод + прогрев v26"
+            $ui.txtCache.Foreground = BrushHex '#FFB347'
+            $ui.dotCache.Fill = BrushHex '#FFB347'
+            $ui.pillCache.BorderBrush = BrushHex '#6B4E24'
+        } elseif ($ci.LibraryStale) {
+            $ui.txtCache.Text = "$tag`: Автопрогрев при старте (~30с)"
             $ui.txtCache.Foreground = BrushHex '#FFB347'
             $ui.dotCache.Fill = BrushHex '#FFB347'
             $ui.pillCache.BorderBrush = BrushHex '#6B4E24'
@@ -2150,7 +2183,10 @@ function Do-Launch([bool]$ForceTv4k) {
         Set-Busy $true "Первый запуск v60 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
-        Invoke-WarmUsed $victoryExe $envMap | Out-Null
+        Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
+    } elseif ($ci.Checked -and $ci.LibraryStale) {
+        Set-Busy $true "Автопрогрев библиотеки пайплайнов ($modeLabel, ~30–60 сек)..."
+        Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
     } elseif ($ci.Checked -and $ci.UsedMissing -gt 0) {
         Set-Busy $true "Автодогрев $($ci.UsedMissing) пайплайнов ($modeLabel, ~20–40 сек)..."
         Invoke-WarmUsed $victoryExe $envMap | Out-Null
@@ -2219,7 +2255,10 @@ function Do-AutoBench([string]$mode) {
             Set-Busy $true ("Автобенч [$idx/$total]: перевод шейдеров $mLbl (~1.5 мин)...")
             Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
             Set-Busy $true ("Автобенч [$idx/$total]: прогрев пайплайнов $mLbl (~1 мин)...")
-            Invoke-WarmUsed $victoryExe $envMap | Out-Null
+            Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
+        } elseif ($ci.Checked -and $ci.LibraryStale) {
+            Set-Busy $true ("Автобенч [$idx/$total]: прогрев библиотеки пайплайнов ($mLbl)...")
+            Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
         } elseif ($ci.Checked -and $ci.UsedMissing -gt 0) {
             Set-Busy $true ("Автобенч [$idx/$total]: догрев $($ci.UsedMissing) пайплайнов ($mLbl)...")
             Invoke-WarmUsed $victoryExe $envMap | Out-Null
