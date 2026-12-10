@@ -648,7 +648,11 @@ impl Convolver {
             let (re, im) = (&mut self.re, &mut self.im);
             re.fill(0.0);
             im.fill(0.0);
-            re[..p].copy_from_slice(&input[c * p..][..p]);
+            // A sample that is not finite is silence: once in the spectra ring
+            // it would poison every output sample with NaN across all partitions (larp #5132).
+            for (dst, &s) in re[..p].iter_mut().zip(&input[c * p..][..p]) {
+                *dst = if s.is_finite() { s } else { 0.0 };
+            }
             self.fft.run(re, im, false);
             let slot = self.at * bins;
             self.x_re[c][slot..][..bins].copy_from_slice(&re[..bins]);

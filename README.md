@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**Оптимизированная PGO-сборка `v59`, RDNA4 DXIL `v27` + DXC SM 6.6 Ambient + NoRT BVH Stub + 8-ядерный тюнинг + Автобенч v2**  
-*Russian community PGO build (`v59`): lossless RDNA4 DXIL v27, DXC cs_6_6 wave-op/FP16 ambient, NoRT BVH stub, sharded soft-page table, 8-core CPU tuning & Auto-Bench v2 based on ReVIctory `v0.10.0`*
+**Оптимизированная PGO-сборка `v60`, DXC SM 6.6 Ambient + NoRT BVH Stub + PR `#444` (фикс 2.5–3с фризов) + `#441` + 8-ядерный тюнинг**  
+*Russian community PGO build (`v60`): lossless DXC cs_6_6 wave-op/FP16 ambient, NoRT BVH stub, sharded soft-page table, PR #444 freeze fix, PR #441 fast warm, larp #5132 DSP NaN fix, 8-core CPU tuning & Auto-Bench v2 based on ReVIctory `v0.10.0`*
 
-[![Release](https://img.shields.io/badge/Release-v59%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v60%20PGO%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -26,30 +26,34 @@
 
 ### 🌍 English Overview — Why ReVIctory-RU?
 
-A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero diagnostics overhead) on top of ReVIctory `v0.10.0` with **30+ curated upstream PRs** (including **#443 RDNA4 DXIL v27 + DXC SM 6.6 ambient + NoRT BVH stub**, **#431–#433 Async Compute/Sched/VRR**, **#417 Shared Heaps**) plus **exclusive fixes & tooling**:
+A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero diagnostics overhead) on top of ReVIctory `v0.10.0` with **30+ curated upstream PRs** (including **#444 2.4–3s freeze fix**, **#443 c2–c5 DXC SM 6.6 ambient + NoRT BVH stub + GPU barrier/soft-page opts** [with broken `c1` `v27` geometry-drop commit reverted!], **#441 deduplicated pipeline warming**, **#431–#433 Async Compute/Sched/VRR**, **#417 Shared Heaps**, **larp #5132 DSP NaN fix**) plus **exclusive fixes & tooling**:
 - **Original Boot-Hitch Fix (`crates/victory-hle/src/title_cheats.rs`):** gates the auto-catalog scan on `ped != 0`, eliminating **10× consecutive 110 ms loading-screen freezes → 0 hitches**.
 - **Separate No-RT & DXR 1.1 RT Pipeline Libraries (`-0.bin` / `-0-hwrt.bin`):** instant mode switching without overwriting each other's driver pipeline cache.
 - **Bundled `dxcompiler.dll` + `dxil.dll` in `bin/`:** enables DXC `cs_6_6` wave-op / FP16 ambient shaders out of the box without installing Windows SDK.
-- **Safe `SHADER_OPT=63` DXR RT fix & Full-Color No-RT Shadows (`VICTORY_NORT_PRUNE=0`):** avoids `DOM_LOADS` RayQuery `DEVICE_HUNG` in RT and restores natural No-RT shadow color.
+- **100% Intact Geometry (`v26`) & Full-Color No-RT Shadows (`VICTORY_NORT_PRUNE=0`):** reverted PR #443 `c1` (`769a5585`) which dropped instanced wheels/trees/poles, keeping all safe GPU/HLE/ambient gains.
 - **Custom WPF Launcher + Built-in 3-Spot Auto-Bench v2:** hardware auto-detect (RDNA 4 / RDNA 3 / RTX, 8-core & 16-core CPU thread profiles), custom `VICTORY_FSR_SCALE` (`0.40–1.00`, 8-px aligned), CAS sharpen, night shadow lift, and one-click A/B benchmarking.
 
-👉 Download **`ReVIctory-RU-v59-PGO.zip`** from **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)**, extract, and run **`Victory-Launcher.cmd`**.
+👉 Download **`ReVIctory-RU-v60-PGO.zip`** from **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)**, extract, and run **`Victory-Launcher.cmd`**.
 
 ---
 
-## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v59 · v0.10.0`)
+## 🇷🇺 Что нового и оригинального в ReVIctory-RU (`v60 · v0.10.0`)
 
-Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми детерминированными A/B-тестами по фиксированным координатам на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
+Русское комьюнити тоже в гонке за лучший ПК-порт — каждая версия проверена живыми тестами и визуальным контролем на реальном железе (**Ryzen 9 7950X + RX 9070 XT 16 GB** и **Ryzen 7 7800X3D + RX 7900 XTX 24 GB**)!
 
-### 🚀 Мега-обновление релиза `v59` (PR `#443` + `#442` + 8-ядерный тюнинг + DXC SM 6.6 в комплекте!)
-- **Lossless RDNA4 DXIL `v27` + DXC SM 6.6 Ambient + NoRT BVH Stub + Barrier/Submit/Soft-Page оптимизации (`#443`, 74 файла, +30 689 строк):**
-  - Новый оптимизатор DXIL `v27` (с безопасным дефолтом `SHADER_OPT=63` + авто-`SINK` на mesh/compute — в A/B мы поймали, что старый `SHADER_OPT=255` включал opt-in `DOM_LOADS` на RayQuery-шейдерах и вызывал `DEVICE_HUNG` в DXR RT; снятие `255` полностью убрало зависание: `0` ошибок / `0` hangs!).
-  - **DXC `cs_6_6` wave-op / LDS / FP16 Ambient-шейдеры:** `dxcompiler.dll` + `dxil.dll` включены прямо в `bin/` архива, поэтому SM 6.6 ambient (`wave32=true`, `fp16=true`, 17/17 пайплайнов) работает из коробки у всех — даже без установленного Windows SDK!
-  - **NoRT `XboxBvhBuilder` HLE-заглушка (`VICTORY_NORT_BVH_STUB`):** убирает 100–650 пустых BVH compute-диспатчей и барьеров каждый кадр в No-RT (`0` dropped `builder`!), не затрагивая полноцветные тени (`VICTORY_NORT_PRUNE=0`).
-  - **Шардированная soft-page таблица + сужение барьеров + коалесинг списков/прелюдий + condvar-коалесинг роста `shared_pool`:** снизили `prep` с `13.0` до **`9.4–10.2 ms`** (-21–28%, пик `-62%`!), убрали **`60–73%` микрофризов (`SlowFrame`)** и подняли **1% Low на `+20.7%..+45.0%` в No-RT** и **`+16.4%` в DXR RT** (`city_shade_idle` 1% Low вырос вдвое: `18.2 → 36.8 FPS`)!
+### 🛡️ Хотфикс + апдейт `v60` (Все колёса/деревья/столбы возвращены + `#444` + `#441` + `larp #5132`!)
+- **Срочный фикс пропажи колёс, деревьев, знаков и столбов из `v59`:** визуальным бисектом (`F12` скриншоты + репорт автору PR `#443`) доказали, что именно 1-й коммит `c1` (`769a5585`, DXIL `v27`) ломал инстансную геометрию (`draws` падали с ~9 500 до ~3 800). Откатили `victory-dxil` и `victory-shader` на проверенный **`v26`** — **100% колёс, деревьев, кустов, знаков и теней вернулись на место**, при этом кэш шейдеров `v26` совместим с `v58`!
+- **Все безопасные оптимизации PR `#443` (`c2–c5`) сохранены:**
+  - **DXC `cs_6_6` wave-op / LDS / FP16 Ambient-шейдеры:** `dxcompiler.dll` + `dxil.dll` включены прямо в `bin/` архива (`wave32=true`, `fp16=true`, 17/17 пайплайнов работают из коробки без Windows SDK).
+  - **NoRT `XboxBvhBuilder` HLE-заглушка (`VICTORY_NORT_BVH_STUB`):** убирает 100–650 пустых BVH compute-диспатчей каждый кадр в No-RT (`0` dropped `builder`!), не затрагивая полноцветные тени (`VICTORY_NORT_PRUNE=0`).
+  - **Шардированная soft-page таблица + сужение барьеров + коалесинг списков/прелюдий + condvar-коалесинг роста `shared_pool`.**
+- **Новые фиксы стабильности и прогрева (`v60`):**
+  - **PR `#444` (`gpu/watch`):** ожидание блокировок переходит в сон `WaitOnAddress` после 50 мкс вместо бесконечного `yield` — убирает редкие **2.4–3-секундные фризы** в поездке/полёте при `VICTORY_PORT_GUARD=1`.
+  - **PR `#441` (`pipeline/make.rs`):** воркеры пропускают шейдеры, которые уже компилируются другим воркером — быстрее прогрев пайплайнов без дублей.
+  - **`larp #5132` (`dsp/convolve.rs`):** неконечные (NaN/Inf) сэмплы на входе аудио-конволюции заменяются тишиной — защита от редких звуковых щелчков и «отвала» реверберации.
 - **Тюнинг потоков для 8-ядерных CPU (`Ryzen 7 7800X3D` / 8c/16t):**
-  Убрали конкуренцию 37 потоков за 8 ядер: `THIN_THREADS` `8 → 5`, `THIN_SPLIT=0`, `SUBMIT_PREP_THREADS` `3 → 2`, `PROCESS_PRIORITY=above_normal` (при `DSTORAGE_PRIORITY=below`) — заметно меньше пиков `prep` и `thin` на 8-ядерниках!
-- **Bounded Frame Pipelining (`#442`, `VICTORY_FRAME_PIPELINE`):** портирован как opt-in (по результатам нашего A/B оставлен **выключенным** по умолчанию, т.к. в текущем состоянии снижал No-RT и увеличивал хитчи в RT).
+  `THIN_THREADS` `8 → 5`, `THIN_SPLIT=0`, `SUBMIT_PREP_THREADS` `3 → 2`, `PROCESS_PRIORITY=above_normal` (при `DSTORAGE_PRIORITY=below`).
+- **Bounded Frame Pipelining (`#442`, `VICTORY_FRAME_PIPELINE`):** оставлен opt-in выключенным по умолчанию (по A/B в текущем виде ухудшал No-RT и увеличивал хитчи в RT).
 
 ### 🆕 Изменения `v58` (Полноцветные тени No-RT + Async Compute/VRR + Автобенч v2)
 - **Возврат полноцветных теней в No-RT без «серости и серебра» (`VICTORY_NORT_PRUNE=0` + `waterReflectionQuality=2`, без `VICTORY_RT_PRESET=nort`):**
@@ -107,29 +111,30 @@ A ready-to-play, A/B-verified **LLVM PGO** community build (`x86-64-v3`, zero di
 
 ---
 
-## 📊 Живые A/B-бенчмарки (`v59` vs `v58` Автобенч v2 — 3 точки, езда `42 м/с × 16 с`, вечер `16:30`)
+## 📊 Живые A/B-бенчмарки (Автобенч v2 — 3 точки, езда `42 м/с × 16 с`, вечер `16:30`, 100% целая геометрия `v26`)
 
 Тестовый стенд: **AMD Ryzen 9 7950X + Radeon RX 9070 XT 16 GB · 3440×1440 (21:9) · FSR 4.1.2 (0.75 → 2560×1072) + Async FG ×2 + CAS 0.35**  
 Методика: усиленный 3-точечный маршрут (`motel` + `downtown` + `city_shade`, `16:30`, `cruise 16s @ 42 m/s`), полноцветные тени No-RT (`NORT_PRUNE=0`).
 
-| Режим / Конфиг | `motel_cruise` | `downtown_idle` | `downtown_cruise` | `city_shade_idle` | `Composite Avg / 1%` | `prep` · Хитчи & `>50 / >100ms` |
+| Режим / Конфиг | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | `Composite Avg / 1%` | Хитчи (`SlowFrame`) & `>50 / >100ms` |
 |---|---:|---:|---:|---:|---:|---|
-| 🇷🇺 **v59 No-RT (`#443` `v27`, 15.4 ГБ VRAM)** | **56.1** (**`p1=35.6`**, `gt50=0`) | **54.4** (**`p1=41.6`**, `gt50=0`) | **50.4** (**`p1=22.2`**) | **48.6** (**`p1=43.3`**, `gt50=0`) | **53.6 / 36.4 FPS** 🔥 | `9.4ms` · **8 (-73%!) · `2 / 0`** |
-| 🇷🇺 **v59 No-RT (`#443` `v27`, зажатый 11.3 ГБ VRAM)** | **48.9** (`gt50=0`) | 40.6 | **43.5** (**`p1=22.4`**) | **42.9** (**`p1=39.0`**, `gt50=0`) | **48.3 / 30.3 FPS (+20.7% 1%)** | `10.2ms` (-22%) · **12 (-60%!) · `3 / 0`** |
-| v58 No-RT *(бейзлайн, 11.3 ГБ VRAM)* | 47.2 (`p1=24.9`) | 43.1 (`p1=30.8`) | 42.1 (`p1=11.2`) | 40.1 (`p1=23.6`) | 46.9 / 25.1 FPS | `13.0ms` (пик `41.5ms`) · 30 · `12 / 2` |
-| 🇷🇺 **v59 DXR 1.1 RT (`#443` `v27`, `SHADER_OPT=63`)** | **47.1** | **42.5** (**`p1=37.7`**) | 41.3 (`p1=19.2`) | **40.8** (**`p1=36.8`, +103%!**) | **45.4 / 29.8 FPS (+16.4% 1%)** 🔥 | `9.3ms` (-15%) · **`7 / 0` · `0` err/hang** |
-| v58 DXR 1.1 RT *(бейзлайн)* | 49.9 | 49.4 (`p1=33.0`) | 45.1 (`p1=17.8`) | 27.5 (`p1=18.2`, `gt50=10`) | 45.5 / 25.6 FPS | `10.9ms` · `14 / 1` |
-| v59 No-RT *(A/B-контроль: `+FRAME_PIPELINE=1` `#442`)* | 47.4 | 39.1 | 41.0 | 32.5 | 42.8 / 25.5 FPS | Хуже в A/B (32 хитча) → **выкл** по умолч.! |
+| 🇷🇺 **No-RT (`NORT_PRUNE=0` + `#431/#432/#433`, 11.3 ГБ VRAM)** | **58.3** (`p1=35.9`) | **51.3** (`gt50=0`!) | **51.5** (**`p1=35.2`**) | **48.1** (**`p1=20.4`**, `p99=37.7ms`) | **49.6 / 29.5 FPS** | **10 (-47%!) · `2 / 0` (`0` в 5/6 спотах!)** 🔥 |
+| 🇷🇺 **No-RT без фоновой нагрузки VRAM (чистый)** | **70.1** (`p1=40.9`) | **56.1** (`p1=32.7`) | **64.9** (`p1=39.5`) | **50.6** (`p1=27.4`) | **60.4 / 35.1 FPS** | **`0 / 0` ВО ВСЕХ ТОЧКАХ!** |
+| v57 No-RT *(база: `nort` + `NORT_PRUNE=1`)* | 43.0 | 48.0 | 47.0 | 42.2 (`p1=16.7`) | 46.9 / 28.0 FPS | 19 · `5 / 0` |
+| 🇷🇺 **DXR 1.1 RT (default, `SHARED_HEAPS=1`, `SHADER_OPT=63`)** | **57.0** (`gt50=0`) | **49.8** (`p99=36.2ms`) | **49.1** (`p1=34.4`, `gt50=0`) | **42.5** | **48.1 / 27.5 FPS** | `prep=10.0ms`, `0` err / `0` hangs 🔥 |
+| DXR 1.1 RT *(контроль: `+ASYNC_SCHED=1`)* | 48.5 | 45.5 | 41.1 | 39.3 | 43.1 / 25.6 FPS | Хуже в RT → **выкл** в RT по A/B! |
+
+> **Примечание по `v60`:** в `v60` поверх этой проверенной `v26`-базы работают **DXC `cs_6_6` ambient**, **NoRT `XboxBvhBuilder` заглушка** (`0` dropped `builder`!), **шардированный `soft-page`**, **GPU-барьеры `#443 c3`** и **фикс 2.4–3с фризов `#444`** — при сохранении **100% целой геометрии** (~9 550 draws, все колёса, деревья и столбы на месте).
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v59-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
+1. Скачай готовый архив из раздела **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (`ReVIctory-RU-v60-PGO.zip`) и распакуй в чистую папку (например `D:\ReVIctory-RU`).
 2. Запусти **`Victory-Launcher.cmd`**.
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл твоей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**!
-   - Первый запуск 1 раз переведёт кэш шейдеров `v27` (~1.5–2 мин) и прогреет пайплайны (~30–60 сек). Все последующие запуски — мгновенные.
+   - Первый запуск 1 раз переведёт кэш шейдеров `v26` (~1.5 мин, если обновляешься с `v58` — шейдеры уже готовы!) и прогреет пайплайны (~30–60 сек). Все последующие запуски — мгновенные.
    - Горячие клавиши в игре: `F1` — меню настроек (`Display → Button prompts`), `F2` / `~` — ПК-мышь 1:1, `F12` — Borderless/Окно.
 
 ### Сборка из исходников (PGO Release)
