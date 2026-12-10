@@ -483,7 +483,9 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_WIDE_SPIN'] = $(if ($is16) { '200' } else { '0' })
     $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '8' } else { '4' })
     $e['VICTORY_LIST_PRIORITY'] = '1'
-    if (-not $is16) {
+    if ($is16) {
+        $e['VICTORY_PROCESS_PRIORITY'] = 'above_normal'
+    } else {
         $e['VICTORY_PROCESS_PRIORITY'] = $(if ($is8) { 'above_normal' } else { 'normal' })
         $e['VICTORY_SUBMIT_PREP_THREADS'] = '2'
     }
@@ -492,7 +494,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_RELAY_COPY'] = '1'
     $e['VICTORY_AMBIENT'] = '0.8'
     $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
-    if ($cfg.LodPreset -eq 'ultra') {
+    if ($cfg.LodPreset -eq 'ultra' -or $cfg.LodPreset -eq 'off') {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } else {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
