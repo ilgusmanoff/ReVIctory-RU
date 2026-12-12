@@ -15,8 +15,11 @@
 //!    - Promotes the frame's heavy lighting job (phase `1`) to the ring head
 //!      whenever it is still live inside `[head+1 .. head+queued)`, no barrier
 //!      null (`0`) separates `head` from it, and `>= 16` spare command-buffer
-//!      chunk tokens remain. Auto-enabled on CPUs with `>= 12` physical cores;
-//!      override with `VICTORY_LIGHTING_FIRST=0|1`.
+//!      chunk tokens remain, using an order-preserving right-shift so earlier
+//!      producer phases (such as `phase_id = 32`) are never pushed behind later
+//!      dependents (`phase 40/4/46/47`). Off by default after a real-world
+//!      16-core hang dump (frame 48436) showed swap-based reordering deadlocking
+//!      all 4 recording workers; opt-in with `VICTORY_LIGHTING_FIRST=1`.
 //!
 //! Every offset is gated by both the exact retail 1.0.2.1 BLAKE3 hash and
 //! byte-for-byte instruction verification before writing anything.
@@ -46,8 +49,6 @@ const COMMAND_CHUNKS_SPARE_RVA: usize = 0x9C3_D7EC;
 /// Phase ID offset in a job slot (`u32`) and lighting phase ID.
 const JOB_PHASE_ID_OFFSET: usize = 8;
 const LIGHTING_PHASE: u32 = 1;
-/// Minimum physical cores required to auto-enable `VICTORY_LIGHTING_FIRST`.
-const LIGHTING_FIRST_MIN_CORES: usize = 12;
 /// Minimum spare command-buffer chunk tokens before promoting lighting.
 const LIGHTING_FIRST_SPARE: i32 = 16;
 /// Ring capacity (`cmp eax, 80h`).
@@ -152,6 +153,29 @@ fn classify_lighting_promotion(
     (0, head)
 }
 
+/// Pure order-preserving right-shift promotion in the 128-entry ring:
+/// moves `ring[at]` to `ring[head]` and shifts `[head .. at)` right by 1 slot
+/// (modulo 128), so relative ordering of every non-lighting job is preserved
+/// (never pushes an earlier producer like `phase_id = 32` behind dependents).
+/// `apply(dst, Ok(src))` copies `ring[src] -> ring[dst]`; `apply(dst, Err(val))`
+/// writes `val -> ring[dst]`.
+#[inline]
+fn shift_promote_to_head(
+    head: usize,
+    at: usize,
+    pending: usize,
+    mut apply: impl FnMut(usize, Result<usize, usize>),
+) {
+    let mut dst = at & 127;
+    let head = head & 127;
+    while dst != head {
+        let prev = dst.wrapping_sub(1) & 127;
+        apply(dst, Ok(prev));
+        dst = prev;
+    }
+    apply(head, Err(pending));
+}
+
 fn lighting_first(r: &QueueRoom, slot: usize) {
     let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
     if pending != 0 {
@@ -175,9 +199,13 @@ fn lighting_first(r: &QueueRoom, slot: usize) {
                 spare,
             );
             if outcome == 0 {
-                let first = ring.add(head).read_volatile();
-                ring.add(head).write_volatile(pending);
-                ring.add(at).write_volatile(first);
+                shift_promote_to_head(head, at, pending, |dst, op| {
+                    let val = match op {
+                        Ok(src) => ring.add(src).read_volatile(),
+                        Err(v) => v,
+                    };
+                    ring.add(dst).write_volatile(val);
+                });
             }
             let n = LIGHTING_MOVES[outcome].fetch_add(1, Ordering::Relaxed) + 1;
             if outcome == 0 && (n == 1 || n == 256 || (n.is_power_of_two() && n >= 1024)) {
@@ -325,14 +353,11 @@ fn env_falsy(val: Option<&str>) -> bool {
     })
 }
 
-fn lighting_first_enabled(env_val: Option<&str>, cores: Option<usize>) -> bool {
-    if env_truthy(env_val) {
-        return true;
-    }
-    if env_falsy(env_val) {
-        return false;
-    }
-    cores.is_some_and(|n| n >= LIGHTING_FIRST_MIN_CORES)
+fn lighting_first_enabled(env_val: Option<&str>, _cores: Option<usize>) -> bool {
+    // Opt-in only: even within a barrier-free ring window, GTA VI has implicit
+    // producer->consumer dependencies between phases (e.g. phase 32 -> 40/4/46/47).
+    // Keep off by default for 100% hang-free stability on all core counts.
+    env_truthy(env_val)
 }
 
 unsafe fn install_turn_limit(blake3_hex: &str, base: usize, size_of_image: usize) {
@@ -401,8 +426,7 @@ unsafe fn install_phase_queue_room(blake3_hex: &str, base: usize, size_of_image:
     tracing::info!(
         on = lf,
         physical_cores = cores,
-        min_cores = LIGHTING_FIRST_MIN_CORES,
-        "render phases: lighting taken first (auto on >= {LIGHTING_FIRST_MIN_CORES} cores; VICTORY_LIGHTING_FIRST=0|1 overrides)"
+        "render phases: lighting taken first (off by default; VICTORY_LIGHTING_FIRST=1 opts in)"
     );
     let _ = QUEUE_ROOM.set(QueueRoom {
         queued: base + PHASE_QUEUED_RVA,
@@ -470,13 +494,49 @@ mod tests {
 
     #[test]
     fn lighting_first_env_and_core_gating() {
-        assert!(lighting_first_enabled(None, Some(16)));
-        assert!(lighting_first_enabled(None, Some(12)));
+        // Off by default on all core counts (including 12/16-core CPUs).
+        assert!(!lighting_first_enabled(None, Some(16)));
+        assert!(!lighting_first_enabled(None, Some(12)));
         assert!(!lighting_first_enabled(None, Some(8)));
         assert!(!lighting_first_enabled(None, None));
+        // Explicit opt-in enables it; explicit off disables it.
         assert!(lighting_first_enabled(Some("1"), Some(6)));
+        assert!(lighting_first_enabled(Some("true"), Some(16)));
         assert!(!lighting_first_enabled(Some("0"), Some(16)));
         assert!(!lighting_first_enabled(Some("false"), Some(16)));
+    }
+
+    #[test]
+    fn shift_promote_preserves_relative_order_and_wraparound() {
+        // Reproduces the exact frame-48436 layout: phase 32 at head (7), dependents
+        // at 8..=10, lighting at 11 -> lighting moves to 7, phase 32 stays at 8
+        // strictly BEFORE 9..=11 (never pushed to the back!).
+        let mut ring = [0usize; 128];
+        ring[7] = 0x32;
+        ring[8] = 0x40;
+        ring[9] = 0x04;
+        ring[10] = 0x46;
+        ring[11] = 0x01; // lighting
+        shift_promote_to_head(7, 11, 0x01, |dst, op| {
+            ring[dst] = match op {
+                Ok(src) => ring[src],
+                Err(v) => v,
+            };
+        });
+        assert_eq!(&ring[7..=11], &[0x01, 0x32, 0x40, 0x04, 0x46]);
+
+        // Wrap-around across 127 -> 0 -> 1.
+        let mut wrap = [0usize; 128];
+        wrap[127] = 0x32;
+        wrap[0] = 0x40;
+        wrap[1] = 0x01; // lighting
+        shift_promote_to_head(127, 1, 0x01, |dst, op| {
+            wrap[dst] = match op {
+                Ok(src) => wrap[src],
+                Err(v) => v,
+            };
+        });
+        assert_eq!([wrap[127], wrap[0], wrap[1]], [0x01, 0x32, 0x40]);
     }
 
     #[test]
