@@ -541,6 +541,10 @@ pub fn run(
         // AMD Anti-Lag 2's game-tick hook (inert until the option is on).
         // SAFETY: as above.
         unsafe { crate::antilag_hook::install(image.base(), size) };
+        // Fast-camera full motion vectors (#3362) + render-phase queue wait &
+        // barrier-safe LIGHTING_FIRST (auto on >= 12 physical cores).
+        // SAFETY: as above.
+        unsafe { crate::phase_hooks::install(&hash, image.base(), size) };
     }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots. When surgical recomp

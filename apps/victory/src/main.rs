@@ -17,6 +17,8 @@ mod launcher;
 mod mods;
 #[cfg(windows)]
 mod phone_yt;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod phase_hooks;
 #[cfg(windows)]
 mod prompts;
 #[cfg(all(windows, feature = "diagnostics"))]

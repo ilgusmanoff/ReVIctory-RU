@@ -33,7 +33,7 @@ static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, thiserror::Error)]
 pub enum DetourError {
-    #[error("a detour displaces 5 to {MAX_DISPLACED} bytes, not {0}")]
+    #[error("a detour displaces 5 to {MAX_DISPLACED} bytes and a patch as many as it replaces, not {0}")]
     Length(usize),
     #[error("a RIP-relative displacement at offset {0} lies outside the displaced bytes")]
     Displacement(usize),
@@ -132,6 +132,88 @@ pub unsafe fn detour(
     Ok(())
 }
 
+/// Writes `new` over the bytes `old` of title code at `target` (whole
+/// instructions of the same length). On an error the code is left untouched.
+///
+/// # Safety
+/// `target` must be mapped code whose bytes match `old`, `new` must be valid
+/// replacement instructions of identical length, and no thread may execute
+/// those bytes while patching.
+pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    let len = old.len();
+    if len == 0 || new.len() != len {
+        return Err(DetourError::Length(new.len()));
+    }
+    // SAFETY: mapped code, by caller contract.
+    unsafe {
+        if std::slice::from_raw_parts(target as *const u8, len) != old {
+            return Err(DetourError::OtherCode(target));
+        }
+        let mut before = 0u32;
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
+        VirtualProtect(target as *const _, len, before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+    }
+    Ok(())
+}
+
+/// Places position-independent `stub` (ending in `ret`) in a relay page near
+/// `target` and overwrites `old` at `target` with `call stub` (`E8 rel32`)
+/// padded with `0x90` NOPs. Verifies `old` before allocating or writing.
+///
+/// # Safety
+/// `target` must be mapped code whose bytes match `old` (whole instructions,
+/// at least 5 bytes, no interior branch targets), `stub` must preserve all
+/// registers/stack invariants required after `target + old.len()`, and no
+/// thread may execute those bytes while patching.
+pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > SLOT {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // Verify expected bytes before allocating a relay slot.
+    // SAFETY: mapped code, by caller contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our relay page, made temporarily RWX and flushed.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+        }
+        pages[index].1 = used + SLOT;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE8;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: verified above and forwarded from caller contract.
+    unsafe { patch(target, old, &new) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +246,46 @@ mod tests {
             detour(mem as usize, &BODY[..7], &[], hook_fn as *const () as usize, &ORIG).unwrap();
             let f: extern "system" fn(u64) -> u64 = std::mem::transmute(mem);
             assert_eq!(f(10), 34); // (10 + 7) * 2
+
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn patch_and_call_stub_verify_bytes_and_execute() {
+        // Test function: 6 NOPs + `mov eax, 1; ret` (12 bytes).
+        const BODY: [u8; 12] = [
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+        ];
+        static HIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        extern "system" fn bump() {
+            HIT.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut stub = Vec::new();
+        stub.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 28h
+        stub.extend_from_slice(&[0x48, 0xB8]);
+        stub.extend_from_slice(&(bump as *const () as u64).to_le_bytes());
+        stub.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        stub.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 28h; ret
+
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(BODY.as_ptr(), mem.cast::<u8>(), BODY.len());
+            let mut old = 0u32;
+            VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old);
+
+            // Wrong bytes refused for both patch and call_stub.
+            assert!(matches!(patch(mem as usize, &[0xCC; 6], &[0x90; 6]), Err(DetourError::OtherCode(_))));
+            assert!(matches!(call_stub(mem as usize, &[0xCC; 6], &stub), Err(DetourError::OtherCode(_))));
+
+            // Valid call_stub over the 6 NOPs, then patch `mov eax, 1` -> `mov eax, 42`.
+            call_stub(mem as usize, &BODY[..6], &stub).unwrap();
+            patch(mem as usize + 6, &[0xB8, 0x01, 0x00, 0x00, 0x00], &[0xB8, 42, 0, 0, 0]).unwrap();
+
+            let f: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(f(), 42);
+            assert_eq!(HIT.load(Ordering::Relaxed), 1);
 
             VirtualFree(mem, 0, MEM_RELEASE);
         }
