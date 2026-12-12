@@ -1192,6 +1192,9 @@ impl<'a> Lower<'a> {
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
+            if super::mesh_wave32() {
+                s.wave_size = Some(32);
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);

@@ -621,6 +621,51 @@ pub fn wave32_relax() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HWRT_SKIP_PROCEDURAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HWRT_HIT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether mesh shaders declare SM 6.6 `[WaveSize(32)]` (`VICTORY_MESH_WAVE32=1`,
+/// ported from `SousaTrashBin/larp` RC7 `b1ff40c7`): lifts RDNA 4 `.gs`/mesh
+/// occupancy when `amdxc64` would otherwise default unannotated mesh shaders to Wave64.
+pub fn mesh_wave32() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_WAVE32.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_WAVE32").is_some_and(|v| v == "1"))
+}
+
+/// Whether lifted DXR 1.1 `RayQuery` loops OR `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`
+/// (`0x200`) into `allocateRayQuery` flags (`VICTORY_HWRT_SKIP_PROCEDURAL=1`, ported
+/// from `Edynu/larp-amd-rdna` `c2ad9c91` / `SousaTrashBin/larp` `8f5b2694`): all host
+/// BLASes are triangle geometry so procedural-intersection branches are dead.
+pub fn hwrt_skip_procedural() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HWRT_SKIP_PROCEDURAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_SKIP_PROCEDURAL").is_some_and(|v| v == "1"))
+}
+
+/// Whether DXR 1.1 `RayQuery` committed triangle getters (`Barycentrics`, `FrontFace`)
+/// are guarded behind `CommittedStatus() == COMMITTED_TRIANGLE_HIT`
+/// (`VICTORY_HWRT_HIT_GUARD=1`, ported from `VGLALALA/vodka-rdna` `18c57226`):
+/// DXR forbids reading committed triangle state on a miss.
+pub fn hwrt_hit_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HWRT_HIT_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_HIT_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

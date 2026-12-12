@@ -513,6 +513,12 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0");
             }
+            if victory_shader::emit::hwrt_skip_procedural() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_SKIP_PROCEDURAL=1");
+            }
+            if victory_shader::emit::hwrt_hit_guard() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_HIT_GUARD=1");
+            }
         }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
@@ -524,6 +530,9 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::wave32_relax() {
             bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
+        }
+        if victory_shader::emit::mesh_wave32() {
+            bytes.extend_from_slice(b"VICTORY_MESH_WAVE32=1");
         }
         bytes
     });

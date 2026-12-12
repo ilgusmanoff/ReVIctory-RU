@@ -347,3 +347,104 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+#[test]
+fn wave4_switches_default_off_and_toggle_cleanly() {
+    assert!(!super::mesh_wave32());
+    assert!(!super::hwrt_skip_procedural());
+    assert!(!super::hwrt_hit_guard());
+    let prev_m = super::TEST_MESH_WAVE32.replace(Some(true));
+    let prev_s = super::TEST_HWRT_SKIP_PROCEDURAL.replace(Some(true));
+    let prev_h = super::TEST_HWRT_HIT_GUARD.replace(Some(true));
+    assert!(super::mesh_wave32());
+    assert!(super::hwrt_skip_procedural());
+    assert!(super::hwrt_hit_guard());
+    super::TEST_MESH_WAVE32.set(prev_m);
+    super::TEST_HWRT_SKIP_PROCEDURAL.set(prev_s);
+    super::TEST_HWRT_HIT_GUARD.set(prev_h);
+}
+
+#[test]
+fn wave4_mesh_wave32_sets_psv0_wave_size_32() {
+    let mut s = Shader::new(false);
+    s.mesh = Some(super::shader::Mesh {
+        max_vertices: 64,
+        max_primitives: 64,
+        topology: 2,
+    });
+    s.threads = Some([64, 1, 1]);
+    s.wave_size = Some(32);
+    let entry = s.entry;
+    s.m.terminate(entry, Term::Ret);
+    let dxil = s.finish();
+    let c = crate::dxbc::Container::parse(&dxil).expect("container");
+    let psv0 = c.part(crate::dxbc::FourCC(*b"PSV0")).expect("PSV0");
+    // PSV0 starts with a 4-byte info size (48), followed by the 48-byte PSVRuntimeInfo2.
+    let info = &psv0.data[4..52];
+    let min_wave = u32::from_le_bytes(info[16..20].try_into().unwrap());
+    let max_wave = u32::from_le_bytes(info[20..24].try_into().unwrap());
+    assert_eq!((min_wave, max_wave), (32, 32), "PSV0 declares WaveSize(32) for mesh shader");
+}
+
+#[test]
+fn wave4_hit_guard_and_skip_procedural_emit_valid_dxil() {
+    use super::bitcode::opt;
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let entry = s.entry;
+    let tlas = s.root_tlas_handle(SLOT_TLAS_BASE);
+    let uav = s.root_uav_handle(0);
+    // FORCE_OPAQUE (0x1) | SKIP_PROCEDURAL_PRIMITIVES (0x200)
+    let rq = s.allocate_ray_query(entry, 0x201);
+    let zero = s.m.i32(0);
+    let mask = s.m.i32(0xFF);
+    let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+    let (ox, oy, oz) = (f(&mut s, 0.0), f(&mut s, 0.0), f(&mut s, -1.0));
+    let (dx, dy, dz) = (f(&mut s, 0.0), f(&mut s, 0.0), f(&mut s, 1.0));
+    let (tmin, tmax) = (f(&mut s, 0.001), f(&mut s, 100.0));
+    s.ray_query_trace_inline(entry, rq, tlas, zero, mask, [ox, oy, oz], tmin, [dx, dy, dz], tmax);
+    let head = s.m.new_block();
+    let done = s.m.new_block();
+    s.m.terminate(entry, Term::Br(head));
+    let more = s.ray_query_proceed(head, rq);
+    s.m.terminate(head, Term::CondBr(more, head, done));
+
+    let st_i = s.ray_query_state_i32(done, rq, rq_op::COMMITTED_STATUS);
+    let k1 = s.m.i32(1);
+    let hit = s.m.cmp(done, pred::EQ, st_i, k1);
+    let hit_blk = s.m.new_block();
+    let join_blk = s.m.new_block();
+    s.m.terminate(done, Term::CondBr(hit, hit_blk, join_blk));
+    let u_f = s.ray_query_state_vec_f32(hit_blk, rq, rq_op::COMMITTED_TRIANGLE_BARYCENTRICS, 0);
+    let u_i = s.m.cast(hit_blk, Cast::Bitcast, u_f, s.t.i32);
+    let ff = s.ray_query_state_i1(hit_blk, rq, rq_op::COMMITTED_TRIANGLE_FRONT_FACE);
+    let k_fe = s.m.i32(0xfe);
+    let k_ff = s.m.i32(0xff);
+    let ff_i = s.m.select(hit_blk, ff, k_fe, k_ff);
+    s.m.terminate(hit_blk, Term::Br(join_blk));
+
+    let phi_u = s.m.phi(join_blk, s.t.i32);
+    s.m.set_phi(phi_u, vec![(u_i, hit_blk), (zero, done)]);
+    let phi_ff = s.m.phi(join_blk, s.t.i32);
+    s.m.set_phi(phi_ff, vec![(ff_i, hit_blk), (k_ff, done)]);
+    let undef = s.m.undef(s.t.i32);
+    let (mask4, align) = (s.m.i8(15), s.m.i32(4));
+    s.op(
+        join_blk,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, phi_u, phi_ff, zero, zero, mask4, align],
+    );
+    s.m.terminate(join_blk, Term::Ret);
+    s.m.optimise(opt::ALL);
+    let mut dxil = s.finish();
+    let c = crate::dxbc::Container::parse(&dxil).expect("container");
+    let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+    let features = u64::from_le_bytes(sfi0.data[..8].try_into().unwrap());
+    assert_ne!(features & 0x10_0000, 0, "SFI0 declares Raytracing_Tier_1_1");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut dxil).expect("dxil.dll accepts hit-guarded SKIP_PROCEDURAL RayQuery");
+    }
+}
