@@ -852,11 +852,19 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
+            // Batching small tightly-packed surfaces avoids one memcpy per row.
+            // Keep large copies row-wise: bulk memcpy regressed the 1080p benchmark (larp #4169).
+            const MAX_BATCH: usize = 64 * 1024;
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
+                let linear_z = z as usize * depth_pitch;
+                if m.pitch == m.width && row_pitch == bytes && slice_bytes <= MAX_BATCH {
+                    copy_run::<DETILE>(src, dst, base as usize, linear_z, slice_bytes);
+                    continue;
+                }
                 for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let linear_row = linear_z + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
                     copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
                 }
@@ -1640,6 +1648,46 @@ mod tests {
             })
             .unwrap();
             assert_eq!(tiled.size, single.size * u64::from(samples));
+        }
+    }
+
+    #[test]
+    fn linear_copies_match_rows_across_slice_and_row_padding() {
+        // Port of larp #4169: verify <= 64 KiB batching and > 64 KiB row fallback
+        // match byte-for-byte across padded rows, depth slices, and non-zero mip offsets.
+        let cases = [(128, 512, 256), (128, 514, 256), (128, 8, 263), (126, 8, 252), (126, 8, 256)];
+        for (width, height, row_pitch) in cases {
+            let d = Desc {
+                dimension: Dimension::Tex3d,
+                depth: 4,
+                ..desc(width, height, 3, 4, Swizzle::LINEAR)
+            };
+            let layout = Layout::new(&d).unwrap();
+            let mip = &layout.mips[1];
+            let depth_pitch = row_pitch * mip.height as usize + 11;
+            let mut tiled: Vec<u8> = (0..layout.size as usize)
+                .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xff) as u8)
+                .collect();
+            let mut linear = vec![0xab; depth_pitch * mip.depth as usize];
+            layout.detile(&tiled, 1, 0, &mut linear, row_pitch, depth_pitch).unwrap();
+            for z in 0..mip.depth {
+                for y in 0..mip.height {
+                    let lr = z as usize * depth_pitch + y as usize * row_pitch;
+                    let bytes = mip.width as usize * 4;
+                    let tr = (u64::from(z) * layout.slice_size + mip.offset + u64::from(y) * u64::from(mip.pitch) * 4) as usize;
+                    assert_eq!(&linear[lr..lr + bytes], &tiled[tr..tr + bytes]);
+                }
+            }
+            let expected_tiled = tiled.clone();
+            tiled.fill(0xcd);
+            layout.tile(&mut tiled, 1, 0, &linear, row_pitch, depth_pitch).unwrap();
+            for z in 0..mip.depth {
+                for y in 0..mip.height {
+                    let bytes = mip.width as usize * 4;
+                    let tr = (u64::from(z) * layout.slice_size + mip.offset + u64::from(y) * u64::from(mip.pitch) * 4) as usize;
+                    assert_eq!(&tiled[tr..tr + bytes], &expected_tiled[tr..tr + bytes]);
+                }
+            }
         }
     }
 

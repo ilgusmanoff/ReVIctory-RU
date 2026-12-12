@@ -139,7 +139,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
-                ui_part: crate::framegen::ui_part(stage, bytes),
+                ui_part: crate::framegen::ui_part(stage, &full.to_hex()[..16], bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
                 watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
                 #[cfg(windows)]

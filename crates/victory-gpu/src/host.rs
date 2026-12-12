@@ -3585,13 +3585,102 @@ struct CardRange {
     /// As declared (title addresses), for the statistics.
     declared: (usize, usize),
     span: crate::shadow::CardSpan,
-    /// Its first piece's dword in the compare's results.
+    /// Its first piece's dword in the compare's results; unused when `compared` is false.
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+}
+
+/// One compare dispatch for consecutive or overlapping pieces of one buffer
+/// sharing the same skew and compare mode (ported from `larpcity/larp` #3392).
+struct PieceRun {
+    owner: usize,
+    skew: u32,
+    mode: u32,
+    first: u32,
+    pieces: u32,
+    at: u32,
+}
+
+fn plan_pieces(
+    runs: &mut Vec<PieceRun>,
+    floor: usize,
+    owner: usize,
+    skew: u32,
+    mode: u32,
+    first: u32,
+    pieces: u32,
+    next: &mut u32,
+    capacity: u64,
+) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor
+        && let Some(last) = runs.last_mut()
+        && last.skew == skew
+        && last.mode == mode
+        && first <= last.first + last.pieces
+    {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity {
+            return None;
+        }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity {
+        return None;
+    }
+    let at = *next;
+    runs.push(PieceRun {
+        owner,
+        skew,
+        mode,
+        first,
+        pieces,
+        at,
+    });
+    *next += pieces;
+    Some(at)
+}
+
+#[cfg(test)]
+#[test]
+fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
+    let mut runs = Vec::new();
+    let mut next = 7;
+    assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 2, 1, 2, &mut next, 12), Some(7));
+    assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 2, 2, 2, &mut next, 12), Some(8));
+    assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 2, 6, 1, &mut next, 12), Some(10));
+    assert_eq!(plan_pieces(&mut runs, 2, 3, 0, 2, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 2, 4, 0, 2, 6, 2, &mut next, 12), None);
+    assert_eq!(plan_pieces(&mut runs, 2, 5, 0, 2, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(next, 12);
+    assert_eq!(
+        runs.iter()
+            .map(|r| (r.owner, r.first, r.pieces))
+            .collect::<Vec<_>>(),
+        [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn different_skews_or_modes_never_share_compare_flags() {
+    for first in [1, 2] {
+        let mut runs = Vec::new();
+        let mut next = 0;
+        assert_eq!(plan_pieces(&mut runs, 0, 0, 4, 2, 1, 1, &mut next, 3), Some(0));
+        assert_eq!(plan_pieces(&mut runs, 0, 1, 12, 2, first, 1, &mut next, 3), Some(1));
+        assert_eq!(plan_pieces(&mut runs, 0, 2, 12, 1, first, 1, &mut next, 3), Some(2));
+        assert_eq!(
+            runs.iter().map(|r| (r.owner, r.skew, r.mode)).collect::<Vec<_>>(),
+            [(0, 4, 2), (1, 12, 2), (2, 12, 1)]
+        );
+    }
 }
 
 /// Whether declared carded buffers that repeatedly return zero GPU write diffs
@@ -5311,7 +5400,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Use `made_host()` so early CPU fence waits never initialize or block on
+    // D3D12 device creation (ported from `larpcity/larp` #6123).
+    let Some(host) = made_host() else {
         return;
     };
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -7121,9 +7212,14 @@ impl Host {
             pre_sync,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
+        // results go behind those of plans still in the air. Coalesce adjacent
+        // or overlapping piece runs per buffer (ported from `larpcity/larp` #3392).
         let mut at = work.taken;
+        let capacity = work.differs.2 / 4;
+        let mut compares: Vec<PieceRun> = Vec::new();
+        let declared_mode = if flown { 2 } else { 1 };
         for (shadow, ranges) in &declared {
+            let floor = compares.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -7138,39 +7234,60 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result = twin
+                    .then(|| {
+                        plan_pieces(
+                            &mut compares,
+                            floor,
+                            plan.ranges.len(),
+                            span.skew,
+                            declared_mode,
+                            span.first,
+                            span.pieces,
+                            &mut at,
+                            capacity,
+                        )
+                    })
+                    .flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result.unwrap_or(0),
+                    compared: result.is_some(),
                     picked: false,
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         for (shadow, from, len) in looked {
+            let floor = compares.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && let Some(slot_at) = plan_pieces(
+                    &mut compares,
+                    floor,
+                    plan.ranges.len(),
+                    span.skew,
+                    1,
+                    span.first,
+                    span.pieces,
+                    &mut at,
+                    capacity,
+                )
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (*from, from + len),
                     span,
-                    at,
+                    at: slot_at,
                     compared: true,
                     picked: true,
                 });
-                at += span.pieces;
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -7235,7 +7352,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
@@ -7243,7 +7361,13 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        let merged = crate::shadow::CardSpan {
+                            first: run.first,
+                            skew: run.skew,
+                            pieces: run.pieces,
+                            ..r.span
+                        };
+                        card_pass(list, &merged, size as u32, run.at, run.mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;

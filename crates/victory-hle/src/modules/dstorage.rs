@@ -35,6 +35,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+#[path = "dstorage_inflate_cache.rs"]
+mod inflate_cache;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -150,7 +153,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let generation = NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, generation });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -282,8 +286,29 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static NEXT_FILE_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct File {
     files: Files,
+    generation: u64,
+}
+
+fn total_ram_gib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `status` is valid and `dwLength` is initialized.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return Some(status.ullTotalPhys >> 30);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1862,6 +1887,23 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if bc == 0
+        && let Some(result) = inflate_cache::serve(request)
+    {
+        let decoded = result.map_err(|hr| fail(hr, "zlib"))?;
+        into_destination(request, decoded.len(), |out| {
+            out.copy_from_slice(&decoded);
+            Ok(decoded.len())
+        })
+        .map_err(|hr| fail(hr, "copying"))?;
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size = decoded.len(),
+            "dstorage: request done (inflate cache)"
+        );
+        return Ok(());
+    }
     if super::xmem::streaming_1155() {
         // As at 11:55: the source and the inflated bytes in buffers made for
         // the request (`read_source_1155`).

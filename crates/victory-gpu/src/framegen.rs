@@ -1940,10 +1940,20 @@ pub(crate) enum UiPart {
     Pixel,
 }
 
-/// The UI composite's programs, by the names in their containers.
+/// The UI composite's programs, by the names in their containers (or known
+/// 16-hex content hashes from `larp-amd 4.7`).
 const UI_COMPOSITE: [(&str, &[u8], UiPart); 2] = [
     ("vertex", b"sga_dr_vs_pos_color_tex", UiPart::Vertex),
     ("pixel", b"default_ps_tex", UiPart::Pixel),
+];
+
+const UI_COMPOSITE_HASHES: [(&str, &str, UiPart); 4] = [
+    // SDR UI composite (DXGI_FORMAT_R8G8B8A8_UNORM = 28)
+    ("vertex", "0602c2384acbb3b2", UiPart::Vertex),
+    ("pixel", "a78d088fa55aa495", UiPart::Pixel),
+    // HDR10 UI composite (DXGI_FORMAT_R10G10B10A2_UNORM = 24, PQ/BT.2020)
+    ("vertex", "8652ce3974dde3c4", UiPart::Vertex),
+    ("pixel", "76cf21306691cd0c", UiPart::Pixel),
 ];
 
 fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
@@ -1953,10 +1963,20 @@ fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
         .map(|(.., part)| *part)
 }
 
-/// Its part in the title's UI composite, for a shader of `stage` (none
-/// without the HUD-less picture).
-pub(crate) fn ui_part(stage: &str, container: &[u8]) -> Option<UiPart> {
-    hudless_on().then(|| ui_part_of(stage, container)).flatten()
+fn ui_part_by_hash(stage: &str, hash: &str) -> Option<UiPart> {
+    UI_COMPOSITE_HASHES
+        .iter()
+        .find(|(s, h, _)| *s == stage && *h == hash)
+        .map(|(.., part)| *part)
+}
+
+/// Its part in the title's UI composite, for a shader of `stage` and content
+/// `hash` (none without the HUD-less picture).
+pub(crate) fn ui_part(stage: &str, hash: &str, container: &[u8]) -> Option<UiPart> {
+    if !hudless_on() {
+        return None;
+    }
+    ui_part_of(stage, container).or_else(|| ui_part_by_hash(stage, hash))
 }
 
 /// The title's presented picture: width and height, and format (from the
@@ -2307,6 +2327,11 @@ mod tests {
             None
         );
         assert_eq!(ui_part_of("compute", &container("default_ps_tex")), None);
+        assert_eq!(ui_part_by_hash("vertex", "0602c2384acbb3b2"), Some(UiPart::Vertex));
+        assert_eq!(ui_part_by_hash("pixel", "a78d088fa55aa495"), Some(UiPart::Pixel));
+        assert_eq!(ui_part_by_hash("vertex", "8652ce3974dde3c4"), Some(UiPart::Vertex));
+        assert_eq!(ui_part_by_hash("pixel", "76cf21306691cd0c"), Some(UiPart::Pixel));
+        assert_eq!(ui_part_by_hash("pixel", "0602c2384acbb3b2"), None);
         assert!(hudless_switch(None) && hudless_switch(Some("1")) && !hudless_switch(Some(" 0")));
     }
 

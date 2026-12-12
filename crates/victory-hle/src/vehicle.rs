@@ -40,7 +40,9 @@
 
 #[cfg(windows)]
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::modules::gameinput::{A, KeyState, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER};
 use victory_core::bindings::Action;
@@ -179,6 +181,112 @@ fn build_supported(hash: &str) -> bool {
 /// Keyboard driving is on, the build matched, and a driver's seat is read.
 pub fn keyboard_driving() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in progressive keyboard steering (`VICTORY_SMOOTH_STEERING`, larp #4329).
+// ---------------------------------------------------------------------------
+
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+/// Faster release factor relative to attack tau so releasing A/D centers crisply.
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
+/// Title stick dead zone lifted past once steering moves off center.
+const STEER_DEAD_ZONE: f32 = 0.14;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+fn steer_now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Parses `VICTORY_SMOOTH_STEERING`:
+/// blank / `0` / `off` / `false` / `no` -> `None`;
+/// `1` / `on` / `true` / `yes` -> `Some(120.0)` ms;
+/// any positive finite number -> clamped to `30..=500` ms.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(DEFAULT_STEERING_RAMP_MS),
+        _ => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn reset_smooth_steering() {
+    if smooth_steering_ms().is_some() {
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`STEER_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (STEER_DEAD_ZONE + (1.0 - STEER_DEAD_ZONE) * mag.min(1.0))
+    }
+}
+
+fn apply_smooth_steering(left_x: f32) -> f32 {
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        return left_x;
+    };
+    let mut state = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    step_smooth_steering(&mut state, left_x, steer_now_us(), ramp_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -528,9 +636,16 @@ pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadSt
         (false, false)
     };
     if !driving_active(true, seat, menu_or_shop) {
+        reset_smooth_steering();
         return pad;
     }
-    seated_overrides(pad, keys, mouse, wheel_open)
+    let mut out = seated_overrides(pad, keys, mouse, wheel_open);
+    if wheel_open {
+        reset_smooth_steering();
+    } else {
+        out.left_x = apply_smooth_steering(out.left_x);
+    }
+    out
 }
 
 /// The overrides themselves (`seated`'s body, pure, so the precedence is
@@ -869,7 +984,12 @@ pub unsafe fn install_if_asked(base: usize, size: usize, hash: &str) {
     BASE.store(base, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
+        let smooth_ms = std::env::var("VICTORY_SMOOTH_STEERING")
+            .ok()
+            .and_then(|v| parse_smooth_steering_ms(&v));
+        SMOOTH_STEERING_MS_BITS.store(smooth_ms.map_or(0, f32::to_bits), Ordering::Release);
         tracing::info!(
+            smooth_steering_ms = ?smooth_ms,
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
     }
@@ -1265,6 +1385,44 @@ mod tests {
         assert_eq!(open.right_trigger, 1.0, "W adds gas on top of the held RT");
         assert_eq!(open.left_y, 1.0, "Shift still leans with the wheel open");
         assert_eq!(open.buttons & A, 0, "sprint yields to lean as before");
+    }
+
+    #[test]
+    fn smooth_steering_parser_and_ramp_behavior() {
+        assert_eq!(parse_smooth_steering_ms(""), None);
+        assert_eq!(parse_smooth_steering_ms("0"), None);
+        assert_eq!(parse_smooth_steering_ms("off"), None);
+        assert_eq!(parse_smooth_steering_ms("1"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("180"), Some(180.0));
+        assert_eq!(parse_smooth_steering_ms("999"), Some(MAX_STEERING_RAMP_MS));
+
+        let mut st = SteerState::default();
+        let mut t = 1_000_000u64;
+        // First tap does not snap straight to full lock, yet clears dead zone.
+        let v1 = step_smooth_steering(&mut st, 1.0, t, 120.0);
+        assert!(v1 > STEER_DEAD_ZONE && v1 < 0.45, "first tap={v1}");
+        t += 16_667;
+        let v2 = step_smooth_steering(&mut st, 1.0, t, 120.0);
+        assert!(v2 > v1 && v2 < 0.7, "second tap={v2}");
+        // Hold for ~0.5s approaches full lock.
+        for _ in 0..30 {
+            t += 16_667;
+            step_smooth_steering(&mut st, 1.0, t, 120.0);
+        }
+        let full = step_smooth_steering(&mut st, 1.0, t + 16_667, 120.0);
+        assert!(full > 0.98, "held steer={full}");
+        // Release centers faster than attack and rests cleanly at 0.0.
+        t += 16_667;
+        for _ in 0..30 {
+            t += 16_667;
+            step_smooth_steering(&mut st, 0.0, t, 120.0);
+        }
+        assert_eq!(step_smooth_steering(&mut st, 0.0, t + 16_667, 120.0), 0.0);
+        // Long idle gap resets raw state cleanly.
+        let fresh = step_smooth_steering(&mut st, -1.0, t + 1_000_000, 120.0);
+        assert!(fresh < -STEER_DEAD_ZONE && fresh > -0.45, "after gap={fresh}");
     }
 }
 
