@@ -76,15 +76,6 @@
 //!   path is an alternative presentation that needs an A/B. `2560x1440`
 //!   (1.5x) is not supported: the 61-byte `OUTPUT` site has no room for a
 //!   non-integer `lea`, so it stays on the one-plane path.
-//! - **HUD scale.** `VICTORY_HUD_SCALE=<0.5..1.5>` multiplies the interface's
-//!   4K-relative layout scale above, so the HUD can be made smaller (or larger)
-//!   on native ultrawide and on 16:9 outputs alike. The pause-map cursor
-//!   transform and the `fwuiSafeZone` normalization use the same baked scale
-//!   ([`hud_layout_scale_for_output`], [`ui_safezone_scale_code_baked`]), so the
-//!   map reticle and SafeZone containers stay aligned with the re-scaled HUD.
-//!   Ported from iceboerg00/larp-amd #661's HUD scale option; that PR's separate
-//!   centered/edges virtual stage (hud_virtual) is not ported, as it needs the
-//!   title-side interface-size redirect, not just a scale.
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
@@ -108,41 +99,20 @@ mod ui_plane;
 /// custom or ultrawide resolution.
 const KEPT_STOCK_MODES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// An even `(width, height)` inside the title's output range, or `None`.
-#[cfg(any(windows, test))]
-fn usable_monitor_size(w: i32, h: i32) -> Option<(u32, u32)> {
-    if w < 640 || h < 360 {
-        return None;
-    }
-    let w = (w as u32) & !1;
-    let h = (h as u32) & !1;
-    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
-}
-
-/// Returns the primary display's real `(width, height)` on Windows
-/// (even-rounded).
-///
-/// The display mode is what the panel actually shows; `GetSystemMetrics` is
-/// virtualized on a scaled desktop, so on a 150 % display it undershoots the
-/// resolution `VICTORY_OUTPUT=native` is asking for. The system metric is
-/// only the fallback when the mode query fails.
+/// Returns the primary desktop monitor's `(width, height)` on Windows (even-rounded).
 #[cfg(windows)]
 pub fn primary_monitor_size() -> Option<(u32, u32)> {
-    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    // SAFETY: `mode` is zeroed with `dmSize` set and the call writes it.
-    let mode_size = unsafe {
-        let mut mode: DEVMODEW = std::mem::zeroed();
-        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-        let ok = EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode);
-        (ok != 0).then_some((mode.dmPelsWidth as i32, mode.dmPelsHeight as i32))
-    };
-    if let Some((w, h)) = mode_size.and_then(|(w, h)| usable_monitor_size(w, h)) {
-        return Some((w, h));
-    }
     // SAFETY: plain system metric queries.
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    usable_monitor_size(w, h)
+    if w >= 640 && h >= 360 {
+        let w = (w as u32) & !1;
+        let h = (h as u32) & !1;
+        if (640..=7680).contains(&w) && (360..=4320).contains(&h) {
+            return Some((w, h));
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]
@@ -419,38 +389,6 @@ pub fn ui_scale_for_output(width: u32, height: u32) -> Option<f32> {
     ((scale - 1.0).abs() > 1e-4).then_some(scale)
 }
 
-/// `VICTORY_HUD_SCALE=<0.5..1.5>`: user multiplier on the HUD's 4K-relative
-/// layout scale (xmem/larp `hud_layout` options, ported without the title-side
-/// virtual stage). `None` when unset or out of range.
-pub fn parse_hud_scale(spec: &str) -> Option<f32> {
-    let scale = spec.trim().parse::<f32>().ok()?;
-    (scale.is_finite() && (0.5..=1.5).contains(&scale)).then_some(scale)
-}
-
-/// `VICTORY_HUD_SCALE` for this process, said once when malformed.
-pub fn asked_hud_scale() -> Option<f32> {
-    let spec = std::env::var("VICTORY_HUD_SCALE").ok()?;
-    let scale = parse_hud_scale(&spec);
-    if scale.is_none() {
-        eprintln!("VIctory: VICTORY_HUD_SCALE={spec}: expected 0.5 to 1.5");
-    }
-    scale
-}
-
-/// The HUD layout scale to bake at [`UI_SCALE`]: the 4K-relative
-/// [`ui_scale_for_output`] times `VICTORY_HUD_SCALE` (default `1.0`), clamped to
-/// `0.25..=3.0` so an extreme combination never reaches a degenerate layout.
-///
-/// `None` when the result is exactly `1.0` (nothing to patch: 3840x2160 HUD
-/// space as authored). Native ultrawide (5120x2160, `1.0`) and 16:9 (2160p,
-/// `1.0`) gain a scale only from the user's multiplier.
-pub fn hud_layout_scale_for_output(width: u32, height: u32, hud_scale: Option<f32>) -> Option<f32> {
-    let base = (width as f32 / 3840.0).min(height as f32 / 2160.0);
-    let user = hud_scale.unwrap_or(1.0).clamp(0.5, 1.5);
-    let total = (base * user).clamp(0.25, 3.0);
-    ((total - 1.0).abs() > 1e-4).then_some(total)
-}
-
 /// What goes at [`UI_SCALE`] for `scale` (using `provider_rel_target` as the
 /// image offset of `DAT_14999abb0`, normally [`UI_SCREEN_PROVIDER`]).
 pub fn ui_scale_code_with_target(scale: f32, provider_target: usize) -> Vec<u8> {
@@ -629,46 +567,6 @@ pub fn ui_safezone_scale_code() -> Vec<u8> {
     )
 }
 
-/// [`ui_safezone_scale_code`] for a layout scale baked into the code instead of
-/// derived at run time from the window's `(w, h)`: when `VICTORY_HUD_SCALE`
-/// changes the HUD's scale, the safe-zone normalization must divide by the same
-/// value the [`UI_SCALE`] patch wrote, not by the window's own 4K ratio.
-pub fn ui_safezone_scale_code_baked(scale: f32) -> Vec<u8> {
-    let at = UI_SAFEZONE_SCALE.at;
-    let mut c = Vec::with_capacity(UI_SAFEZONE_SCALE.bytes.len());
-    // Convert (ebx=w, eax=h) -> (xmm8, xmm9); xmm10 = the baked layout scale.
-    c.extend([0xc5, 0x7a, 0x2a, 0xc3]); // vcvtsi2ss xmm8, xmm0, ebx
-    c.extend([0xc5, 0x7a, 0x2a, 0xc8]); // vcvtsi2ss xmm9, xmm0, eax
-    c.push(0xb8); // mov eax, scale_bits
-    c.extend(scale.to_le_bytes());
-    c.extend([0xc5, 0x79, 0x6e, 0xd0]); // vmovd xmm10, eax
-    // Only normalize screen-space UI (r14 == DAT_14999abb0).
-    c.extend([0x4c, 0x3b, 0x35]); // cmp r14, [rip + rel32]
-    c.extend(rel(UI_SCREEN_PROVIDER, at + c.len() + 4));
-    let jne_disp_idx = c.len() + 1;
-    c.extend([0x75, 0x00]); // jne skip_scale
-    let scaled_start = c.len();
-    c.push(0xe8); // call ui_safezone_helper (xmm8 /= xmm10; xmm9 /= xmm10)
-    c.extend(rel(UI_SAFEZONE_HELPER.at, at + c.len() + 4));
-    c.extend([0xc4, 0x41, 0x2a, 0x5e, 0xd2]); // vdivss xmm10, xmm10, xmm10 (1.0f)
-    // skip_scale:
-    c[jne_disp_idx] = (c.len() - scaled_start) as u8;
-    // Derive safe-zone dimensions and half-margins directly from [rdi+0x1f0/+0x1f4].
-    c.extend([0xc5, 0x7a, 0x10, 0x1d]); // vmovss xmm11, [rip + rel32] (0.5f)
-    c.extend(rel(UI_HALF_F32, at + c.len() + 4));
-    c.extend([0xc5, 0x3a, 0x59, 0xb7, 0xf0, 0x01, 0x00, 0x00]); // vmulss xmm14, xmm8, [rdi+0x1f0]
-    c.extend([0xc5, 0x32, 0x59, 0xbf, 0xf4, 0x01, 0x00, 0x00]); // vmulss xmm15, xmm9, [rdi+0x1f4]
-    c.extend([0xc4, 0xc1, 0x3a, 0x5c, 0xce]); // vsubss xmm1, xmm8, xmm14
-    c.extend([0xc4, 0xc1, 0x32, 0x5c, 0xc7]); // vsubss xmm0, xmm9, xmm15
-    c.extend([0xc5, 0x22, 0x59, 0xe1]); // vmulss xmm12, xmm11, xmm1
-    c.extend([0xc5, 0x22, 0x59, 0xe8]); // vmulss xmm13, xmm11, xmm0
-    c.extend([0x31, 0xdb]); // xor ebx, ebx
-    c.extend([0x4c, 0x8d, 0x74, 0x24, 0x20]); // lea r14, [rsp+0x20]
-    assert!(c.len() <= UI_SAFEZONE_SCALE.bytes.len());
-    c.resize(UI_SAFEZONE_SCALE.bytes.len(), 0x90);
-    c
-}
-
 /// Pause-map cursor setter helper (`FUN_1423247b0`), called by `FUN_1423246d0`
 /// to write `m_cursorX` (`+0x140`) and `m_cursorY` (`+0x144`) and notify `fwui`
 /// data bindings.
@@ -785,21 +683,7 @@ pub const MAP_CURSOR_MARKER_PHYS: Site = Site {
 ///
 /// Returns `None` when the transform is the identity (`3840x2160`).
 pub fn map_cursor_ui_transform(width: u32, height: u32) -> Option<(f32, f32, f32)> {
-    map_cursor_ui_transform_with(width, height, None)
-}
-
-/// [`map_cursor_ui_transform`] for a HUD layout scale that may carry
-/// `VICTORY_HUD_SCALE`: the cursor's centered `3840x2160` mapping must use the
-/// same total scale the [`UI_SCALE`] patch baked, or the reticle drifts from
-/// the re-scaled map on the pause menu.
-pub fn map_cursor_ui_transform_with(width: u32, height: u32, hud_scale: Option<f32>) -> Option<(f32, f32, f32)> {
-    let scale = match hud_scale {
-        // No user factor: exactly the previous mapping (and no HUD scale patch).
-        None => ui_scale_for_output(width, height).unwrap_or(1.0),
-        // With one, the total the UI_SCALE patch baked; `None` means that patch
-        // was not written (total 1.0), so the cursor must stay in physical space too.
-        Some(_) => hud_layout_scale_for_output(width, height, hud_scale)?,
-    };
+    let scale = ui_scale_for_output(width, height).unwrap_or(1.0);
     let inv_scale = 1.0f32 / scale;
     let off_x = 1920.0 - (width as f32) * 0.5 * inv_scale;
     let off_y = 1080.0 - (height as f32) * 0.5 * inv_scale;
@@ -1195,7 +1079,6 @@ pub fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
 pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: bool, own_interface: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut patch_aspect = asked_ultrawide();
-    let hud_scale = asked_hud_scale();
     if let Some((w, h)) = asked_output() {
         // A split interface plane needs the title's own OUTPUT, pool-check and
         // pool-size bytes to be the expected ones; otherwise the one-plane
@@ -1216,12 +1099,11 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
             let value = format!("{w}x{h} scene, 3840x2160 interface");
             // `requested` checked above, so the patch exists.
             let code = ui_plane::output_code(w, h).expect("split output has a patch");
-            let pool_bytes = ui_plane::split_pool_bytes((w, h));
             asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
             asked.push((
                 &POOL_SIZE,
-                pool_size_code(pool_bytes),
-                format!("{} MiB for {value}", pool_bytes >> 20),
+                pool_size_code(ui_plane::SPLIT_POOL_BYTES),
+                format!("{} MiB for {value}", ui_plane::SPLIT_POOL_BYTES >> 20),
             ));
             asked.push((&OUTPUT, code, value));
         } else {
@@ -1271,12 +1153,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
         let map_own_interface = own_interface;
         let own_interface = own_interface || root_scale.is_some();
         if !own_interface
-            && let Some(ui_scale) = hud_layout_scale_for_output(w, h, hud_scale)
+            && let Some(ui_scale) = ui_scale_for_output(w, h)
         {
-            let label = match hud_scale {
-                Some(user) => format!("{ui_scale:.4}x for {w}x{h} (HUD x{user:.2})"),
-                None => format!("{ui_scale:.4}x for {w}x{h}"),
-            };
+            let label = format!("{ui_scale:.4}x for {w}x{h}");
             // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
             let root_ok = unsafe {
                 matches(base, size, &UI_SCALE) == Patched::Done
@@ -1292,24 +1171,14 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                 };
                 if safezone_ok {
                     asked.push((&UI_SAFEZONE_HELPER, ui_safezone_helper_code(), label.clone()));
-                    // With a user HUD scale the run-time 4K ratio differs from the
-                    // baked layout scale, so the normalization uses the baked value.
-                    let safezone = match hud_scale {
-                        Some(_) => ui_safezone_scale_code_baked(ui_scale),
-                        None => ui_safezone_scale_code(),
-                    };
-                    asked.push((&UI_SAFEZONE_SCALE, safezone, label));
+                    asked.push((&UI_SAFEZONE_SCALE, ui_safezone_scale_code(), label));
                 }
             } else {
                 tracing::warn!("resolution: skipping UI scale patches (one or more fwui root sites differ)");
             }
         }
         if !map_own_interface
-            && let Some((inv_scale, off_x, off_y)) = if interface.is_some() {
-                map_cursor
-            } else {
-                map_cursor_ui_transform_with(w, h, hud_scale)
-            }
+            && let Some((inv_scale, off_x, off_y)) = map_cursor
         {
             // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
             let map_ok = unsafe {
@@ -1398,11 +1267,6 @@ mod tests {
         assert_eq!(map_layout((1920, 1080), Some((3840, 2160))), ((3840, 2160), None));
         // 720p split: the same interface plane.
         assert_eq!(map_layout((1280, 720), Some((3840, 2160))), ((3840, 2160), None));
-        // 1440p split: the same native 4K plane (1.5x), so the map is 4K too.
-        let interface_1440 = ui_plane::interface_size((2560, 1440))
-            .expect("1440p carries the native 4K interface plane");
-        assert_eq!(interface_1440, (3840, 2160));
-        assert_eq!(map_layout((2560, 1440), Some(interface_1440)), ((3840, 2160), None));
         // Off (the default): the output size as today, with the cursor moved
         // from physical output pixels into the 3840x2160 safezone (the
         // interface scale, 2x at 1080p).
@@ -2025,75 +1889,5 @@ mod tests {
 
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
-    }
-
-    #[test]
-    fn hud_scale_setting_parses_and_bounds_the_user_factor() {
-        assert_eq!(parse_hud_scale("0.8"), Some(0.8));
-        assert_eq!(parse_hud_scale(" 1.5 "), Some(1.5));
-        assert_eq!(parse_hud_scale("0.5"), Some(0.5));
-        assert_eq!(parse_hud_scale("0.49"), None);
-        assert_eq!(parse_hud_scale("1.51"), None);
-        assert_eq!(parse_hud_scale("0x1"), None);
-        assert_eq!(parse_hud_scale("NaN"), None);
-        assert_eq!(parse_hud_scale(""), None);
-    }
-
-    #[test]
-    fn hud_layout_scale_covers_ultrawide_16_9_and_the_user_factor() {
-        // Without the user factor the total is exactly the previous scale.
-        assert_eq!(hud_layout_scale_for_output(3840, 2160, None), None);
-        assert_eq!(hud_layout_scale_for_output(2560, 1440, None), ui_scale_for_output(2560, 1440));
-        slow_close(hud_layout_scale_for_output(2560, 1440, None).unwrap(), 2.0 / 3.0);
-        // Native ultrawide 5120x2160 is 1.0 as authored; the user factor scales it.
-        assert_eq!(hud_layout_scale_for_output(5120, 2160, None), None);
-        assert_eq!(hud_layout_scale_for_output(5120, 2160, Some(0.75)), Some(0.75));
-        // The user factor is clamped to 0.5..=1.5, never trusted beyond it.
-        slow_close(hud_layout_scale_for_output(1920, 1080, Some(9.0)).unwrap(), 0.5 * 1.5);
-        slow_close(hud_layout_scale_for_output(1920, 1080, Some(0.01)).unwrap(), 0.5 * 0.5);
-        // Narrow aspects (16:10) stay width-limited, as before.
-        slow_close(hud_layout_scale_for_output(2560, 1600, None).unwrap(), 2560.0 / 3840.0);
-    }
-
-    #[test]
-    fn the_baked_safezone_code_carries_the_hud_scale() {
-        let scale = 0.5334f32;
-        let code = ui_safezone_scale_code_baked(scale);
-        assert_eq!(code.len(), UI_SAFEZONE_SCALE.bytes.len());
-        assert!(
-            code.windows(4).any(|w| w == scale.to_le_bytes()),
-            "the baked layout scale is an immediate of the code"
-        );
-        assert_ne!(code, ui_safezone_scale_code());
-        // The default (no user factor) path keeps the run-time-derived code.
-        assert_eq!(ui_safezone_scale_code(), ui_safezone_scale_code_with_targets(UI_SCREEN_PROVIDER, UI_SAFEZONE_HELPER.at, UI_INV_3840, UI_INV_2160, UI_HALF_F32));
-    }
-
-    #[test]
-    fn the_pause_map_cursor_transform_uses_the_hud_scale() {
-        let plain = map_cursor_ui_transform(2560, 1440).unwrap();
-        slow_close(plain.0, 1.5);
-        // 2/3 * 1.5 = 1.0: the mapping is the identity, so no cursor patch.
-        assert_eq!(map_cursor_ui_transform_with(2560, 1440, Some(1.5)), None);
-        // 2/3 * 0.75 = 0.5: the reticle maps into twice the virtual space.
-        let small = map_cursor_ui_transform_with(2560, 1440, Some(0.75)).unwrap();
-        slow_close(small.0, 2.0);
-        // Native ultrawide (base 2/3) gains a mapping only from the user factor.
-        assert_eq!(map_cursor_ui_transform_with(2560, 1440, Some(1.0)), Some(plain));
-    }
-
-    fn slow_close(a: f32, b: f32) {
-        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
-    }
-
-    /// Q0-6: the size query keeps only even sizes the title accepts.
-    #[cfg(any(windows, test))]
-    #[test]
-    fn monitor_sizes_are_even_and_in_range() {
-        assert_eq!(usable_monitor_size(2560, 1440), Some((2560, 1440)));
-        assert_eq!(usable_monitor_size(2561, 1441), Some((2560, 1440)));
-        assert_eq!(usable_monitor_size(1919, 1079), Some((1918, 1078)));
-        assert_eq!(usable_monitor_size(320, 200), None);
-        assert_eq!(usable_monitor_size(8000, 1440), None);
     }
 }

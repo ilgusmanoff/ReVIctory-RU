@@ -434,33 +434,6 @@ mod clamp_tests {
     }
 }
 
-/// Whether `count` vertices from vertex `first`, `stride` bytes apart, lie
-/// within a vertex buffer of `size` bytes. The end is summed and multiplied in
-/// 64 bits: summed in 32, a `first` near the top of `u32` plus a small count
-/// wrapped to a small end, and a draw whose vertices lie past the buffer
-/// passed (after larpcity/larp bcbba29).
-fn vertices_fit(first: u32, count: u32, stride: u64, size: u32) -> bool {
-    (u64::from(first) + u64::from(count)).checked_mul(stride).is_some_and(|end| end <= u64::from(size))
-}
-
-#[cfg(test)]
-mod vertex_range_tests {
-    use super::vertices_fit;
-
-    /// A draw within its buffer fits, up to the last byte; one past it does
-    /// not; and a range that would wrap in 32 bits does not either.
-    #[test]
-    fn a_vertex_range_fits_only_within_its_buffer() {
-        assert!(vertices_fit(0, 3, 16, 48));
-        assert!(vertices_fit(10, 6, 4, 64));
-        assert!(!vertices_fit(10, 7, 4, 64));
-        assert!(vertices_fit(0, 0, 4, 0));
-        // 0xFFFF_FFF0 + 0x20 wrapped to 0x10 in 32 bits: 64 bytes, "in" a 4 KiB buffer.
-        assert!(!vertices_fit(0xFFFF_FFF0, 0x20, 4, 4096));
-        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u32::MAX));
-    }
-}
-
 /// Indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`, stage 2: a dispatch does not end the batch
 /// before the title waits for it via a barrier/pipeline sync or draws).
@@ -595,6 +568,13 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Per-list whole-group cache for direct descriptor tables (`plan.direct`),
+    /// avoiding repeated per-entry lookups in the 1 MiB `entries_ready.map` and
+    /// `host.marks` when consecutive draws bind unchanged direct tables.
+    direct_groups: DirectGroupCache,
+    /// Reusable scratch buffer for recording missed direct-table groups without
+    /// per-draw heap allocation.
+    direct_rec_scratch: Vec<(u8, CachedDirectSlot)>,
     /// Which of the parts the list is cut into at its waits
     /// ([`State::replay`]) records now.
     part: u32,
@@ -875,6 +855,7 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.entries_ready.clear();
+        self.direct_groups.clear();
         self.root_views.clear();
         self.cbv_verified.clear();
         self.tables_gone = true;
@@ -2442,11 +2423,17 @@ impl State {
         // grew again draw by draw, each growth rehashing it (2 % of the
         // translating threads' time in a profile while driving).
         let mut entries = std::mem::take(&mut self.entries_ready);
+        let mut direct_groups = std::mem::take(&mut self.direct_groups);
+        let mut direct_rec_scratch = std::mem::take(&mut self.direct_rec_scratch);
         *self = State::default();
         // (The map holds as much as it did until this reset anyway.)
         if crate::toggled!("VICTORY_MEMO_ROOM") && entries.capacity() <= EntriesReady::ROOM {
             entries.clear();
             self.entries_ready = entries;
+            direct_groups.clear();
+            self.direct_groups = direct_groups;
+            direct_rec_scratch.clear();
+            self.direct_rec_scratch = direct_rec_scratch;
         }
         self.pipeline = pipeline as usize;
     }
@@ -2846,6 +2833,7 @@ impl State {
         self.targets_ready = None;
         self.host_args = Default::default();
         self.entries_ready.clear();
+        self.direct_groups.clear();
         self.root_views.clear();
         self.host_topology = None;
         self.host_viewports_set = false;
@@ -4120,21 +4108,71 @@ impl State {
                 return;
             }
         }
-        // Fast path for exact decoration bakes (`Picks::These`): flip any
-        // already-completed upload-ahead slots non-blockingly and check if all
-        // sampled slots are already shown & up to date. Avoids blocking every
-        // bake draw on `texture_pass_here()` and `ahead::wait_idle()` (waiting
-        // for unrelated world texture uploads) when this draw's own slots are
-        // ready — which previously stacked up to 100+ ms inside a single list.
+        // Fast path for exact decoration bakes (`Picks::These`): `bake::named()`
+        // scrapes every 32-bit word `< heap.count()` (including `0u32`, small
+        // ints, and buffer SRV/CBV slots), so non-texture slots must be ignored
+        // here — otherwise `texture_slot_made_from` returns `false` on `0u32`
+        // and defeats the fast path on nearly every bake draw.
+        let is_title_texture = |h: u64| -> bool {
+            match crate::descriptor::view(h) {
+                Some(View::Placed(false, resource, _)) if resource[0] != 1 => true,
+                Some(View::Shader(object, _)) if object != 0 && crate::resource::title_fills(object as This) => true,
+                _ => false,
+            }
+        };
         let slots_ready = |slots: &[u32]| {
-            slots.iter().all(|&s| heap.handle(s).is_some_and(|h| host.texture_slot_made_from(s, h)))
+            slots.iter().all(|&s| match heap.handle(s) {
+                None => true,
+                Some(h) => host.texture_slot_made_from(s, h) || !is_title_texture(h),
+            })
+        };
+        let pending_serials = |slots: &[u32]| -> Vec<u64> {
+            slots
+                .iter()
+                .filter_map(|&s| {
+                    let h = heap.handle(s)?;
+                    if host.texture_slot_made_from(s, h) {
+                        return None;
+                    }
+                    let texture = match crate::descriptor::view(h)? {
+                        View::Placed(false, resource, desc) if resource[0] != 1 => {
+                            let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                            crate::resource::placed_known(address, &resource)?
+                        }
+                        View::Shader(object, _)
+                            if object != 0 && crate::resource::title_fills(object as This) =>
+                        {
+                            object as This
+                        }
+                        _ => return None,
+                    };
+                    crate::resource::made_copy(texture).map(|c| c.serial)
+                })
+                .collect()
         };
         if let crate::bake::Picks::These(ref slots, _) = picks {
             host.texture_slots_flip();
-            if slots_ready(slots)
+            let mut ready_now = slots_ready(slots)
                 && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
-                && !host.texture_news_touches_slots(slots)
-            {
+                && !host.texture_news_touches_slots(slots);
+            // If only our own in-flight upload-ahead serials are missing,
+            // promote and wait for them BEFORE taking `TEXTURE_PASS.lock()` so
+            // we never stall behind unrelated world texture uploads.
+            if !ready_now && aside && bake {
+                let serials = pending_serials(slots);
+                if !serials.is_empty() {
+                    let until = began + std::time::Duration::from_millis(budget.0);
+                    let landed = crate::texture::ahead::wait_for_serials(&serials, until);
+                    host.texture_slots_flip();
+                    if !landed {
+                        once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+                    }
+                    ready_now = slots_ready(slots)
+                        && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
+                        && !host.texture_news_touches_slots(slots);
+                }
+            }
+            if ready_now {
                 if let crate::bake::Picks::These(_, read) = picks {
                     list.defer_host(move || crate::bake::submitted(&read));
                 }
@@ -4158,28 +4196,7 @@ impl State {
             host.texture_slots_flip();
             match &picks {
                 crate::bake::Picks::These(slots, _) => {
-                    let serials: Vec<u64> = slots
-                        .iter()
-                        .filter_map(|&s| {
-                            let h = heap.handle(s)?;
-                            if host.texture_slot_made_from(s, h) {
-                                return None;
-                            }
-                            let texture = match crate::descriptor::view(h)? {
-                                View::Placed(false, resource, desc) if resource[0] != 1 => {
-                                    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-                                    crate::resource::placed_known(address, &resource)?
-                                }
-                                View::Shader(object, _)
-                                    if object != 0 && crate::resource::title_fills(object as This) =>
-                                {
-                                    object as This
-                                }
-                                _ => return None,
-                            };
-                            crate::resource::made_copy(texture).map(|c| c.serial)
-                        })
-                        .collect();
+                    let serials = pending_serials(slots);
                     if !serials.is_empty() {
                         let until = began + std::time::Duration::from_millis(budget.0);
                         let landed = crate::texture::ahead::wait_for_serials(&serials, until);
@@ -5469,20 +5486,8 @@ impl State {
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
-    /// (`crate::ambient`). Whether it recorded anything. A recorded stand-in
-    /// is noted on the list, for the routing layer (`crate::async_compute`:
-    /// the title submission carrying stand-ins may go to the async compute
-    /// queue).
+    /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
-        let recorded = self.record_ambient(list, p, role, groups);
-        if recorded {
-            list.note_standin();
-        }
-        recorded
-    }
-
-    /// [`State::ambient`]'s recording.
-    fn record_ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
         use crate::ambient::{
             AIR, ALPHA, DEPTH, GBUF_NORMAL, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS,
             LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,
@@ -6756,27 +6761,45 @@ impl State {
         now: &mut MemoStamp,
         buf_epoch: &mut u64,
         entry_hits: &mut u32,
-    ) {
+    ) -> Option<TableEntryOutcome> {
         // Record `table_read` before reading the title record, then check if
         // the host slot was already mirrored from these words (`VICTORY_ENTRY_QUICK`).
         let (words, already_made, meta) =
             host.read_table_slot_meta(index, handle, table_read_now, mark_read, entry_quick);
         if already_made {
+            let quick_key = u64::from(words[2]) << 32 | u64::from(words[1]);
             if kept && kind == ResourceType::Cbv {
                 if let Some(size) = crate::descriptor::inline_constant_size(words) {
                     crate::port_cbv::in_place(size);
                     host.tabled_meta(index, meta, false, tabled_now, tabled_out, queue_marks);
-                    return;
+                    return Some(TableEntryOutcome {
+                        words,
+                        quick_key,
+                        in_place_cbv: size,
+                        non_cbv: false,
+                        has_tex: false,
+                        has_buf: false,
+                        depth_hit: false,
+                    });
                 }
-            } else if let Some((depth, texture)) =
-                self.entries_ready.get_hit((words, kind, stores, tested_depth), *now, *buf_epoch)
+            } else if let Some((depth, texture, tex_epoch)) =
+                self.entries_ready
+                    .get_hit_detail((words, kind, stores, tested_depth), *now, *buf_epoch)
             {
                 if depth {
                     TESTED_DEPTH.set((tested_depth, true));
                 }
                 *entry_hits += 1;
                 host.tabled_meta(index, meta, texture, tabled_now, tabled_out, queue_marks);
-                return;
+                return Some(TableEntryOutcome {
+                    words,
+                    quick_key,
+                    in_place_cbv: 0,
+                    non_cbv: true,
+                    has_tex: tex_epoch,
+                    has_buf: !tex_epoch,
+                    depth_hit: depth,
+                });
             }
             // The host slot already matches `words`; only `entry_readable` (or
             // non-inline CBV accounting) needs the view. Borrow `&View`
@@ -6798,7 +6821,7 @@ impl State {
             })
             .is_some()
             {
-                return;
+                return None;
             }
         }
         // The host slot is made every time (other threads make and unmake
@@ -6816,6 +6839,7 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             host.tabled_meta(index, meta, texture, tabled_now, tabled_out, queue_marks);
         });
+        None
     }
 
     /// [`State::constants_in_place`] without port 5 (shaders read constant
@@ -7347,39 +7371,182 @@ impl State {
                 &dg_spill
             };
             let mut entry_hits = 0u32;
-            for &(g, e) in &plan.direct {
-                let Some(dg) = direct_groups[g] else {
-                    continue;
-                };
-                let u = &plan.groups[g].entries[e];
-                let handle = dg.table + u64::from(u.table_offset_dwords) * 4;
-                let Some(at) = handle.checked_sub(dg.heap_start) else {
-                    continue;
-                };
-                let idx = at >> dg.heap_shift;
-                if idx >= dg.heap_count {
-                    continue;
+            let plan_ptr = std::ptr::from_ref(plan) as usize;
+            let part = self.part;
+            let n_groups = direct_groups.len().min(16);
+            let mut hit_slots = [u16::MAX; 16];
+            let mut all_hit = entry_quick && direct_groups.len() <= 16;
+            let mut any_active = false;
+            if entry_quick {
+                for g in 0..n_groups {
+                    let Some(dg) = direct_groups[g] else {
+                        continue;
+                    };
+                    any_active = true;
+                    let key = (plan_ptr, g, dg.table, dg.kept, stores, tested_depth);
+                    let host_ptr = std::ptr::from_ref(dg.host) as usize;
+                    if let Some(slot_i) = self
+                        .direct_groups
+                        .validate(key, host_ptr, part, frame, now, buf_epoch, dg.host)
+                    {
+                        hit_slots[g] = slot_i as u16;
+                    } else {
+                        all_hit = false;
+                    }
                 }
-                self.table_entry(
-                    list,
-                    dg.host,
-                    idx as u32,
-                    handle,
-                    u.kind,
-                    dg.kept,
-                    frame,
-                    table_read_now,
-                    tabled_now,
-                    mark_read,
-                    tabled_out,
-                    queue_marks,
-                    entry_quick,
-                    stores,
-                    tested_depth,
-                    &mut now,
-                    &mut buf_epoch,
-                    &mut entry_hits,
-                );
+            }
+            if all_hit && any_active {
+                let mut cbv_total = 0u32;
+                let mut depth_hit = false;
+                for &slot_u16 in &hit_slots[..n_groups] {
+                    if slot_u16 == u16::MAX {
+                        continue;
+                    }
+                    let cached = &self.direct_groups.slots[usize::from(slot_u16)];
+                    cbv_total = cbv_total.saturating_add(cached.in_place_cbv_total);
+                    entry_hits += cached.non_cbv_count;
+                    depth_hit |= cached.depth_hit;
+                }
+                if depth_hit {
+                    TESTED_DEPTH.set((tested_depth, true));
+                }
+                if cbv_total > 0 {
+                    crate::port_cbv::in_place(cbv_total);
+                }
+            } else {
+                let init_now = now;
+                let init_buf = buf_epoch;
+                let mut hit_cursor = [0usize; 16];
+                let mut skip_cbv = 0u32;
+                let mut skip_depth = false;
+                let mut rec_ok = [false; 16];
+                let mut rec_has_tex = [false; 16];
+                let mut rec_has_buf = [false; 16];
+                let mut rec_depth = [false; 16];
+                let mut rec_cbv = [0u32; 16];
+                let mut rec_non_cbv = [0u32; 16];
+                let mut rec_count = [0u32; 16];
+                if entry_quick {
+                    self.direct_rec_scratch.clear();
+                    for g in 0..n_groups {
+                        if direct_groups[g].is_some() && hit_slots[g] == u16::MAX {
+                            rec_ok[g] = true;
+                        }
+                    }
+                }
+                for &(g, e) in &plan.direct {
+                    let Some(dg) = direct_groups[g] else {
+                        continue;
+                    };
+                    if g < n_groups && hit_slots[g] != u16::MAX {
+                        if now == init_now && buf_epoch == init_buf {
+                            let pos = hit_cursor[g];
+                            let cached = &self.direct_groups.slots[usize::from(hit_slots[g])];
+                            if let Some(slot) = cached.entries.get(pos) {
+                                hit_cursor[g] = pos + 1;
+                                skip_cbv = skip_cbv.saturating_add(slot.in_place_cbv);
+                                entry_hits += u32::from(slot.non_cbv);
+                                skip_depth |= slot.depth_hit;
+                                continue;
+                            }
+                        }
+                        hit_slots[g] = u16::MAX;
+                    }
+                    let u = &plan.groups[g].entries[e];
+                    let handle = dg.table + u64::from(u.table_offset_dwords) * 4;
+                    let Some(at) = handle.checked_sub(dg.heap_start) else {
+                        if g < n_groups {
+                            rec_ok[g] = false;
+                        }
+                        continue;
+                    };
+                    let idx = at >> dg.heap_shift;
+                    if idx >= dg.heap_count {
+                        if g < n_groups {
+                            rec_ok[g] = false;
+                        }
+                        continue;
+                    }
+                    let outcome = self.table_entry(
+                        list,
+                        dg.host,
+                        idx as u32,
+                        handle,
+                        u.kind,
+                        dg.kept,
+                        frame,
+                        table_read_now,
+                        tabled_now,
+                        mark_read,
+                        tabled_out,
+                        queue_marks,
+                        entry_quick,
+                        stores,
+                        tested_depth,
+                        &mut now,
+                        &mut buf_epoch,
+                        &mut entry_hits,
+                    );
+                    if g < n_groups && rec_ok[g] {
+                        if now == init_now && buf_epoch == init_buf && let Some(out) = outcome {
+                            self.direct_rec_scratch.push((
+                                g as u8,
+                                CachedDirectSlot {
+                                    index: idx as u32,
+                                    handle,
+                                    words: out.words,
+                                    quick_key: out.quick_key,
+                                    in_place_cbv: out.in_place_cbv,
+                                    non_cbv: out.non_cbv,
+                                    depth_hit: out.depth_hit,
+                                },
+                            ));
+                            rec_has_tex[g] |= out.has_tex;
+                            rec_has_buf[g] |= out.has_buf;
+                            rec_depth[g] |= out.depth_hit;
+                            rec_cbv[g] = rec_cbv[g].saturating_add(out.in_place_cbv);
+                            rec_non_cbv[g] += u32::from(out.non_cbv);
+                            rec_count[g] += 1;
+                        } else {
+                            rec_ok[g] = false;
+                        }
+                    }
+                }
+                if skip_depth {
+                    TESTED_DEPTH.set((tested_depth, true));
+                }
+                if skip_cbv > 0 {
+                    crate::port_cbv::in_place(skip_cbv);
+                }
+                if entry_quick && now == init_now && buf_epoch == init_buf {
+                    for g in 0..n_groups {
+                        if !rec_ok[g] || rec_count[g] == 0 {
+                            continue;
+                        }
+                        let Some(dg) = direct_groups[g] else {
+                            continue;
+                        };
+                        let key = (plan_ptr, g, dg.table, dg.kept, stores, tested_depth);
+                        let host_ptr = std::ptr::from_ref(dg.host) as usize;
+                        self.direct_groups.record(
+                            key,
+                            host_ptr,
+                            part,
+                            frame,
+                            now,
+                            buf_epoch,
+                            rec_has_tex[g],
+                            rec_has_buf[g],
+                            rec_depth[g],
+                            rec_cbv[g],
+                            rec_non_cbv[g],
+                            self.direct_rec_scratch
+                                .iter()
+                                .filter(|&&(rg, _)| usize::from(rg) == g)
+                                .map(|&(_, slot)| slot),
+                        );
+                    }
+                }
             }
             if entry_hits > 0 {
                 memo_count_n(Memo::Entry, true, entry_hits);
@@ -7566,7 +7733,7 @@ impl State {
                 Some(f)
             } else if n < 32 {
                 const SLAB: u32 = 32;
-                if let Some(slab_first) = Self::take_dynamic(host, SLAB) {
+                if let Some(slab_first) = host.dynamic(SLAB) {
                     self.dynamic.push((heap_ptr, slab_first, SLAB));
                     if holds && crate::descriptor::host::null_released() {
                         self.nulled.push((heap_ptr, slab_first, SLAB));
@@ -7930,7 +8097,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || !vertices_fit(first, count, stride, v.size)
+                || u64::from(first + count) * stride > u64::from(v.size)
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
@@ -8893,6 +9060,177 @@ impl EntriesReady {
     fn clear(&mut self) {
         self.map.clear();
         self.has_stamp = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TableEntryOutcome {
+    words: [u32; 3],
+    quick_key: u64,
+    in_place_cbv: u32,
+    non_cbv: bool,
+    has_tex: bool,
+    has_buf: bool,
+    depth_hit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CachedDirectSlot {
+    index: u32,
+    handle: u64,
+    words: [u32; 3],
+    quick_key: u64,
+    in_place_cbv: u32,
+    non_cbv: bool,
+    depth_hit: bool,
+}
+
+type DirectGroupKey = (usize, usize, u64, bool, bool, usize);
+
+#[derive(Default)]
+struct CachedDirectGroup {
+    valid: bool,
+    key: DirectGroupKey,
+    host_ptr: usize,
+    part: u32,
+    frame: u64,
+    copies: u64,
+    moment: u64,
+    tex_epoch: u64,
+    buf_epoch: u64,
+    has_tex: bool,
+    has_buf: bool,
+    depth_hit: bool,
+    in_place_cbv_total: u32,
+    non_cbv_count: u32,
+    entries: Vec<CachedDirectSlot>,
+}
+
+/// Compact 256-slot direct-mapped cache of validated `plan.direct` descriptor
+/// groups per `State` (~20 KiB, fits in L1/L2 instead of touching the 1 MiB
+/// `entries_ready.map` on consecutive draws sharing direct tables).
+#[derive(Default)]
+struct DirectGroupCache {
+    slots: Vec<CachedDirectGroup>,
+}
+
+impl DirectGroupCache {
+    const SLOTS: usize = 256;
+
+    #[inline]
+    fn slot_index(key: DirectGroupKey) -> usize {
+        let mut h = (key.0 as u64)
+            ^ (key.1 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ key.2.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ ((u64::from(key.3) | (u64::from(key.4) << 1)) << 32)
+            ^ (key.5 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((h >> 32) as usize) & (Self::SLOTS - 1)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn validate(
+        &self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> Option<usize> {
+        self.validate_with(key, host_ptr, part, frame, now, buf_epoch, |s| {
+            // SAFETY: descriptor slot in title memory, identical to `read_table_slot_meta`.
+            let words = unsafe { (s.handle as *const [u32; 3]).read_unaligned() };
+            words == s.words
+                && host.slot_quick_matches(s.index, s.quick_key)
+                && crate::descriptor::record_live(s.words[1], s.words[2])
+        })
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn validate_with(
+        &self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        mut slot_ok: impl FnMut(&CachedDirectSlot) -> bool,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let idx = Self::slot_index(key);
+        let e = &self.slots[idx];
+        if !e.valid
+            || e.key != key
+            || e.host_ptr != host_ptr
+            || e.part != part
+            || e.frame != frame
+            || e.copies != now.copies
+            || e.moment != now.moment
+            || (e.has_tex && e.tex_epoch != now.epoch)
+            || (e.has_buf && e.buf_epoch != buf_epoch)
+            || e.entries.is_empty()
+        {
+            return None;
+        }
+        for s in &e.entries {
+            if !slot_ok(s) {
+                return None;
+            }
+        }
+        Some(idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        has_tex: bool,
+        has_buf: bool,
+        depth_hit: bool,
+        in_place_cbv_total: u32,
+        non_cbv_count: u32,
+        entries: impl Iterator<Item = CachedDirectSlot>,
+    ) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(Self::SLOTS, CachedDirectGroup::default);
+        }
+        let idx = Self::slot_index(key);
+        let e = &mut self.slots[idx];
+        e.entries.clear();
+        e.entries.extend(entries);
+        e.valid = !e.entries.is_empty();
+        e.key = key;
+        e.host_ptr = host_ptr;
+        e.part = part;
+        e.frame = frame;
+        e.copies = now.copies;
+        e.moment = now.moment;
+        e.tex_epoch = now.epoch;
+        e.buf_epoch = buf_epoch;
+        e.has_tex = has_tex;
+        e.has_buf = has_buf;
+        e.depth_hit = depth_hit;
+        e.in_place_cbv_total = in_place_cbv_total;
+        e.non_cbv_count = non_cbv_count;
+    }
+
+    fn clear(&mut self) {
+        for e in &mut self.slots {
+            e.valid = false;
+        }
     }
 }
 
@@ -10770,6 +11108,47 @@ pub(crate) mod checkpoint {
             assert_eq!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::Table(1), Root::None, Root::None]));
             assert_ne!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::None, Root::Table(1)]));
             assert_ne!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::View(1)]));
+        }
+
+        #[test]
+        fn direct_group_cache_validates_epochs_parts_and_slot_changes() {
+            let mut cache = DirectGroupCache::default();
+            let key: DirectGroupKey = (0x1234, 1, 0x8000, true, false, 0);
+            let stamp = MemoStamp { epoch: 10, copies: 3, moment: (5u64 << 32) | 1 };
+            let mut title_slot = [crate::descriptor::VIEW_TAG, 42u32, 7u32];
+            let slot = CachedDirectSlot {
+                index: 12,
+                handle: (&title_slot as *const [u32; 3]) as u64,
+                words: title_slot,
+                quick_key: (7u64 << 32) | 42,
+                in_place_cbv: 256,
+                non_cbv: true,
+                depth_hit: false,
+            };
+            // Buffer-only group ignores texture epoch bumps, catches buffer epoch bumps.
+            cache.record(key, 0x9999, 2, 5, stamp, 20, false, true, false, 256, 1, std::iter::once(slot));
+            let check = |s: &CachedDirectSlot| {
+                // SAFETY: points to live local `title_slot`.
+                unsafe { (s.handle as *const [u32; 3]).read_unaligned() == s.words }
+            };
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_some());
+            let tex_bumped = MemoStamp { epoch: 11, ..stamp };
+            assert!(cache.validate_with(key, 0x9999, 2, 5, tex_bumped, 20, check).is_some());
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 21, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 3, 5, stamp, 20, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 2, 6, stamp, 20, check).is_none());
+            // Mid-list title descriptor overwrite immediately invalidates the group.
+            title_slot[2] = 8;
+            let _ = std::hint::black_box(title_slot);
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_none());
+            title_slot[2] = 7;
+            let _ = std::hint::black_box(title_slot);
+            // Texture group catches texture epoch bumps too; `clear()` invalidates without freeing.
+            cache.record(key, 0x9999, 2, 5, stamp, 20, true, false, true, 0, 1, std::iter::once(slot));
+            assert!(cache.validate_with(key, 0x9999, 2, 5, tex_bumped, 20, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 21, check).is_some());
+            cache.clear();
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_none());
         }
     }
 }

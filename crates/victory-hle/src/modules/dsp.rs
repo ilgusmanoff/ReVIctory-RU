@@ -31,11 +31,6 @@
 //! seconds (6) (a 6 s stereo response takes about 0.6 ms per 1024-frame
 //! block, 21 ms of sound, in a release build).
 //!
-//! `VICTORY_REVERB_BYPASS=1` (off by default) skips that convolution work:
-//! every convolution (impulse-response) stream passes its sound through dry,
-//! scaled by the command's ramp as `VICTORY_DSP_CONVOLUTION=dry` does, and no
-//! other DSP block changes. Said once in the log.
-//!
 //! Other block transforms (mono streams without a response) are not
 //! computed: their outputs are silence.
 // shortcut: other transforms output zeros; the title's only one (four
@@ -48,7 +43,7 @@ mod convolve;
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
@@ -93,42 +88,6 @@ fn mode() -> Mode {
         tracing::info!(?mode, max_ir_s = max_ir_seconds(), "audio DSP convolution");
         mode
     })
-}
-
-/// Whether convolution (reverb) streams skip their convolution
-/// (`VICTORY_REVERB_BYPASS=1`; off unless asked): their blocks pass through
-/// dry, so the convolution's CPU work is not done. Other DSP blocks are not
-/// affected.
-fn reverb_bypass() -> bool {
-    static BYPASS: OnceLock<bool> = OnceLock::new();
-    *BYPASS.get_or_init(|| {
-        let bypass = parse_reverb_bypass(std::env::var("VICTORY_REVERB_BYPASS").ok().as_deref());
-        if bypass {
-            tracing::info!(
-                "audio DSP: reverb convolution bypassed (VICTORY_REVERB_BYPASS=1): impulse-response \
-                 streams pass their sound through dry and are not convolved"
-            );
-        }
-        bypass
-    })
-}
-
-/// Parses `VICTORY_REVERB_BYPASS`: on for `1`, `true`, `yes` or `on` (any
-/// case, trimmed); off for nothing, empty or its off spellings; anything else
-/// stays off (the default) with one warning.
-fn parse_reverb_bypass(value: Option<&str>) -> bool {
-    let Some(value) = value else { return false };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => false,
-        "1" | "true" | "yes" | "on" => true,
-        other => {
-            tracing::warn!(
-                value = other,
-                "VICTORY_REVERB_BYPASS: expected 1 (or 0); the reverb is not bypassed"
-            );
-            false
-        }
-    }
 }
 
 /// Longest response kept, in seconds (`VICTORY_DSP_IR_S`).
@@ -201,6 +160,8 @@ pub struct Stream {
     id: u32,
     /// Commands run on our threads ([`asynchronous`]: convolution streams).
     asynchronous: bool,
+    /// Pending worker-side convolution initialization (`WorkerMsg::Init`).
+    init_pending: AtomicBool,
     /// Commands sent to our threads and not yet completed.
     in_flight: AtomicU32,
     engine: Mutex<Engine>,
@@ -257,19 +218,24 @@ struct Job {
     ticket: u32,
 }
 
-// SAFETY: the stream outlives its commands in flight (`XDspDeactivate`
-// waits for them); the output block is the title's, untouched by it until
-// the command completes, as on the console.
-unsafe impl Send for Job {}
+/// Messages handled on `victory-dsp` worker threads in FIFO per-stream order.
+enum WorkerMsg {
+    Init(*const Stream),
+    Command(Job),
+}
+
+// SAFETY: `Stream` outlives both `Init` and `Command` jobs (`XDspDeactivate`
+// waits on both `init_pending` and `in_flight`).
+unsafe impl Send for WorkerMsg {}
 
 /// The DSP threads, made at the first asynchronous stream; a stream's
 /// commands go to thread `id % threads`, so they run in order.
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Mutex<Sender<WorkerMsg>>] {
+    static WORKERS: OnceLock<Vec<Mutex<Sender<WorkerMsg>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
-                let (tx, rx) = channel::<Job>();
+                let (tx, rx) = channel::<WorkerMsg>();
                 std::thread::Builder::new()
                     .name(format!("victory-dsp-{i}"))
                     .spawn(move || {
@@ -281,8 +247,11 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         // Windows' class for sound threads on top, when the
                         // host has it (`audio_class`); reverted on exit.
                         let _class = crate::audio_class::join();
-                        while let Ok(job) = rx.recv() {
-                            run(job);
+                        while let Ok(msg) = rx.recv() {
+                            match msg {
+                                WorkerMsg::Init(stream) => run_init(stream),
+                                WorkerMsg::Command(job) => run(job),
+                            }
                         }
                     })
                     .expect("audio DSP thread");
@@ -292,10 +261,21 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
     })
 }
 
+/// Deferred convolution setup executed on `victory-dsp-{id % n}` ahead of block 1.
+struct PendingConvolve {
+    options: u32,
+    frames: u32,
+    channels: u32,
+    ir_floats: u32,
+    ir: Vec<f32>,
+    id: u32,
+}
+
 /// What a stream's commands do with their blocks.
 enum Work {
     Silence,
     Dry,
+    Pending(Box<PendingConvolve>),
     Convolve(Box<Convolver>),
 }
 
@@ -332,10 +312,8 @@ impl Flow {
     }
 }
 
-/// What a convolution stream does with `ir`, logged: `mode` is
-/// `VICTORY_DSP_CONVOLUTION`, `bypass` is [`reverb_bypass`] (both explicit so
-/// the tests need no environment).
-fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Work {
+/// What a convolution stream does with `ir`, logged.
+fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     let (options, frames, channels, ir_floats, ir) = (
         desc.options,
         desc.frames,
@@ -351,8 +329,21 @@ fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Wor
         // stereo response's channels one after the other.
         unsafe { std::slice::from_raw_parts(ir, ir_floats as usize * ir_channels) }
     };
+    convolution_work_slice(options, frames, channels, ir_floats, ir, id)
+}
+
+fn convolution_work_slice(
+    options: u32,
+    frames: u32,
+    channels: u32,
+    ir_floats: u32,
+    ir: &[f32],
+    id: u32,
+) -> Work {
+    let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
     let p = frames as usize;
-    let analysis = convolve::analyse(ir, ir_channels, p);
+    let (analysis, taps) = convolve::analyse_with_taps(ir, ir_channels, p);
+    let mode = mode();
     let layout = match mode {
         Mode::Auto => analysis.layout,
         Mode::Samples => Some(match analysis.layout {
@@ -362,30 +353,30 @@ fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Wor
         Mode::Dry | Mode::Silent => None,
     };
     let max_taps = (max_ir_seconds() * RATE) as usize;
-    let work = if bypass {
-        // The reverb block: its sound passes through unconvolved rather than
-        // costing the convolution's CPU (VICTORY_REVERB_BYPASS).
-        Work::Dry
-    } else {
-        match (mode, layout) {
-            (Mode::Silent, _) => Work::Silence,
-            (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
-                ir,
-                ir_channels,
-                layout,
-                p,
-                channels as usize,
-                max_taps,
-            ))),
-            // Unrecognised: the sound goes through unconvolved rather than
-            // silencing everything on the submix.
-            _ => Work::Dry,
+    let work = match (mode, layout) {
+        (Mode::Silent, _) => Work::Silence,
+        (_, Some(Layout::Blocks)) if !ir.is_empty() => {
+            let conv = match taps {
+                Some(t) => Convolver::from_taps(t, ir_channels, p, channels as usize, max_taps),
+                None => Convolver::new(ir, ir_channels, Layout::Blocks, p, channels as usize, max_taps),
+            };
+            Work::Convolve(Box::new(conv))
         }
+        (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
+            ir,
+            ir_channels,
+            layout,
+            p,
+            channels as usize,
+            max_taps,
+        ))),
+        // Unrecognised: the sound goes through unconvolved rather than
+        // silencing everything on the submix.
+        _ => Work::Dry,
     };
     let (what, partitions) = match &work {
         Work::Silence => ("silence", 0),
-        Work::Dry if bypass => ("dry (reverb bypass)", 0),
-        Work::Dry => ("dry", 0),
+        Work::Dry | Work::Pending(_) => ("dry", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
     };
     let head: Vec<f32> = ir.iter().take(6).copied().collect();
@@ -416,7 +407,7 @@ fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Wor
     } else {
         log!(debug);
     }
-    if !bypass && mode == Mode::Auto && analysis.layout.is_none() && id < LOGGED_ACTIVATIONS {
+    if mode == Mode::Auto && analysis.layout.is_none() && id < LOGGED_ACTIVATIONS {
         tracing::warn!(
             stream = id,
             finite = analysis.finite,
@@ -531,10 +522,34 @@ pub extern "system" fn XDspActivate(
         *active += 1;
     }
     let id = ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
-    let work = if kind == CONVOLUTION {
-        convolution_work(desc, id, mode(), reverb_bypass())
+    let mode_now = mode();
+    let async_on = asynchronous();
+    let offload = kind == CONVOLUTION
+        && async_on
+        && !matches!(mode_now, Mode::Silent | Mode::Dry)
+        && !desc.ir.is_null()
+        && desc.ir_floats > 0;
+    let (work, is_async) = if offload {
+        let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
+        // SAFETY: title impulse response slice validated non-null and non-empty above.
+        let ir = unsafe { std::slice::from_raw_parts(desc.ir, desc.ir_floats as usize * ir_channels) }.to_vec();
+        (
+            Work::Pending(Box::new(PendingConvolve {
+                options,
+                frames,
+                channels,
+                ir_floats: desc.ir_floats,
+                ir,
+                id,
+            })),
+            true,
+        )
+    } else if kind == CONVOLUTION {
+        let work = convolution_work(desc, id);
+        let is_async = matches!(work, Work::Convolve(_)) && async_on;
+        (work, is_async)
     } else {
-        Work::Silence
+        (Work::Silence, false)
     };
     let samples = desc.frames as usize * desc.channels as usize;
     let new = Box::new(Stream {
@@ -549,7 +564,8 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         })),
         id,
-        asynchronous: matches!(work, Work::Convolve(_)) && asynchronous(),
+        asynchronous: is_async,
+        init_pending: AtomicBool::new(offload),
         in_flight: AtomicU32::new(0),
         engine: Mutex::new(Engine {
             work,
@@ -561,12 +577,42 @@ pub extern "system" fn XDspActivate(
         }),
         spare: Mutex::new(vec![vec![0.0f32; samples]]),
     });
+    let raw = Box::into_raw(new);
     // SAFETY: checked non-null.
     unsafe {
-        status.write(new.status.get().cast_const());
-        stream.write(Box::into_raw(new));
+        status.write((*raw).status.get().cast_const());
+        stream.write(raw);
+    }
+    if offload {
+        let sent = workers()[id as usize % workers().len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(WorkerMsg::Init(raw));
+        if let Err(back) = sent
+            && let WorkerMsg::Init(raw) = back.0
+        {
+            run_init(raw);
+        }
     }
     S_OK
+}
+
+fn resolve_pending(work: &mut Work) {
+    if matches!(work, Work::Pending(_))
+        && let Work::Pending(p) = std::mem::replace(work, Work::Silence)
+    {
+        *work = convolution_work_slice(p.options, p.frames, p.channels, p.ir_floats, &p.ir, p.id);
+    }
+}
+
+fn run_init(stream: *const Stream) {
+    // SAFETY: `XDspDeactivate` waits while `init_pending` is true.
+    let s = unsafe { &*stream };
+    {
+        let mut engine = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_pending(&mut engine.work);
+    }
+    s.init_pending.store(false, Ordering::Release);
 }
 
 pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
@@ -574,9 +620,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
-    let in_flight = unsafe { &(*stream).in_flight };
+    let s = unsafe { &*stream };
     let since = std::time::Instant::now();
-    while in_flight.load(Ordering::Acquire) != 0 {
+    while s.in_flight.load(Ordering::Acquire) != 0 || s.init_pending.load(Ordering::Acquire) {
         if since.elapsed() > std::time::Duration::from_secs(5) {
             tracing::warn!(
                 "audio DSP: a stream's commands still running after 5 s; the stream is left in place"
@@ -681,9 +727,11 @@ pub extern "system" fn XDspSubmitCommand(
         let sent = workers[s.id as usize % workers.len()]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(job);
-        if let Err(back) = sent {
-            run(back.0);
+            .send(WorkerMsg::Command(job));
+        if let Err(back) = sent
+            && let WorkerMsg::Command(job) = back.0
+        {
+            run(job);
         }
     } else {
         run(job);
@@ -704,6 +752,7 @@ fn run(job: Job) {
     let s = unsafe { &*stream };
     {
         let mut engine = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_pending(&mut engine.work);
         if !output.is_null() {
             let frames = s.frames as usize;
             let samples = frames * s.channels as usize;
@@ -713,9 +762,20 @@ fn run(job: Job) {
                 out_scratch,
             } = &mut *engine;
             out_scratch.resize(samples, 0.0);
-            match input.as_deref() {
-                Some(inp) => block(work, inp, out_scratch, frames, s.channels as usize, ramp),
-                None => out_scratch.fill(0.0),
+            match (&mut *work, input.as_deref()) {
+                (Work::Convolve(conv), Some(inp)) => conv.process(inp, out_scratch, ramp),
+                (Work::Dry, Some(inp)) => {
+                    for ch in 0..s.channels as usize {
+                        let base = ch * frames;
+                        let out = &mut out_scratch[base..base + frames];
+                        for (i, (o, &v)) in
+                            out.iter_mut().zip(&inp[base..base + frames]).enumerate()
+                        {
+                            *o = v * ramp.at(i, frames);
+                        }
+                    }
+                }
+                _ => out_scratch.fill(0.0),
             }
             // SAFETY: the title's output buffer holds one block of the stream,
             // one channel after the other when deinterleaved (the title's
@@ -753,34 +813,6 @@ fn run(job: Job) {
     }
     if s.asynchronous {
         s.in_flight.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// One block of a stream's work: `out` (one channel after the other) gets
-/// `input` convolved, passed through scaled by `ramp`, or silence.
-fn block(
-    work: &mut Work,
-    input: &[f32],
-    out: &mut [f32],
-    frames: usize,
-    channels: usize,
-    ramp: Ramp,
-) {
-    match work {
-        Work::Convolve(conv) => conv.process(input, out, ramp),
-        Work::Dry => {
-            for ch in 0..channels {
-                let base = ch * frames;
-                for (i, (o, &v)) in out[base..base + frames]
-                    .iter_mut()
-                    .zip(&input[base..base + frames])
-                    .enumerate()
-                {
-                    *o = v * ramp.at(i, frames);
-                }
-            }
-        }
-        Work::Silence => out.fill(0.0),
     }
 }
 
@@ -1055,93 +1087,5 @@ mod tests {
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-    }
-
-    /// `VICTORY_REVERB_BYPASS`: off unless an on spelling is set; malformed
-    /// values stay off, the default.
-    #[test]
-    fn reverb_bypass_switch_defaults_off_and_parses() {
-        for off in [
-            None,
-            Some(""),
-            Some("   "),
-            Some("0"),
-            Some("off"),
-            Some("false"),
-            Some("no"),
-            Some(" OFF "),
-        ] {
-            assert!(!parse_reverb_bypass(off), "{off:?} must stay off");
-        }
-        for on in [
-            Some("1"),
-            Some("true"),
-            Some("yes"),
-            Some("on"),
-            Some(" 1 "),
-            Some("TRUE"),
-        ] {
-            assert!(parse_reverb_bypass(on), "{on:?} must bypass");
-        }
-        for malformed in [Some("2"), Some("1x"), Some("bypass"), Some("-1")] {
-            assert!(
-                !parse_reverb_bypass(malformed),
-                "{malformed:?} falls back to the default"
-            );
-        }
-    }
-
-    /// The switch skips only the convolution: its streams pass the dry input
-    /// through; without it the block is convolved exactly as before.
-    #[test]
-    fn reverb_bypass_passes_the_dry_block_and_keeps_the_convolution() {
-        let p = 0x400usize;
-        // A response that delays by 3 samples and halves, as plain samples.
-        let mut ir = vec![0f32; p];
-        ir[3] = 0.5;
-        let desc = StreamDesc {
-            kind: CONVOLUTION,
-            options: DEINTERLEAVED,
-            frames: p as u32,
-            channels: 2,
-            ir_floats: p as u32,
-            ir: ir.as_ptr(),
-        };
-        let input: Vec<f32> = (0..2 * p).map(|i| (i % 11) as f32 / 11.0 - 0.5).collect();
-
-        let mut bypassed = convolution_work(&desc, 0, Mode::Auto, true);
-        assert!(
-            matches!(bypassed, Work::Dry),
-            "the bypass does not plan dry work"
-        );
-        let mut got = vec![0f32; 2 * p];
-        block(&mut bypassed, &input, &mut got, p, 2, Ramp::ONE);
-        assert!(
-            got.iter()
-                .map(|v| v.to_bits())
-                .eq(input.iter().map(|v| v.to_bits())),
-            "the bypass must return the dry input unchanged"
-        );
-
-        let mut convolved = convolution_work(&desc, 0, Mode::Auto, false);
-        assert!(
-            matches!(convolved, Work::Convolve(_)),
-            "the default must still convolve"
-        );
-        let mut got = vec![0f32; 2 * p];
-        block(&mut convolved, &input, &mut got, p, 2, Ramp::ONE);
-        for ch in 0..2 {
-            let (out, inp) = (&got[ch * p..][..p], &input[ch * p..][..p]);
-            assert!(
-                out[..3].iter().all(|v| v.abs() < 1e-5),
-                "channel {ch} has a pre-delay"
-            );
-            for i in 3..p {
-                assert!(
-                    (out[i] - 0.5 * inp[i - 3]).abs() < 1e-4,
-                    "channel {ch}, sample {i}"
-                );
-            }
-        }
     }
 }

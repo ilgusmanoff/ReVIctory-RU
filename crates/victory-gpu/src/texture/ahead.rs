@@ -48,26 +48,6 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_none_or(|v| v != "0"))
 }
 
-/// Whether a submission waits only for the host copies its own lists use
-/// (`VICTORY_TEXTURE_SERIAL_WAIT`; on by default, `0` = the global wait, as
-/// before). A/B-testable in diagnostics builds.
-///
-/// The global wait ([`land`]) waits for every upload on its way, so a
-/// submission that uses a few newly streamed textures waits behind unrelated
-/// world uploads for up to the frame's share (`VICTORY_TEXTURES_LAND_US`).
-/// With this on, where the submission's pending textures are known
-/// ([`note_pending`]), only their serials are waited for and promoted
-/// ([`wait_for_serials`]), and a batch whose lists were all left out — which
-/// runs nothing on the card — is not waited for at all.
-pub(crate) fn serial_wait() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_SERIAL_WAIT") {
-        return on;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SERIAL_WAIT").is_none_or(|v| v != "0"))
-}
-
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
@@ -192,98 +172,68 @@ pub(crate) fn send(job: &Arc<Job>) {
 
 struct OutState {
     next_seq: u64,
+    /// All queued + in-flight jobs (used by [`wait_idle`] on drain/resize/tests).
     in_flight: BTreeSet<u64>,
+    /// Jobs already submitted via `ExecuteCommandLists` on the copy queue
+    /// (excludes jobs waiting behind CPU detiling in `QUEUE`, so [`land_through`]
+    /// never stalls `victory-send` behind multi-ms CPU `staging.refresh()`).
+    submitted_in_flight: BTreeSet<u64>,
 }
 
 /// Jobs sent and not finished yet, tracked by monotonic sequence so a
-/// submission waits only for uploads already queued before it was prepared
-/// rather than stalling behind newer textures discovered while it waits.
+/// submission waits only for GPU copy-engine uploads already submitted before
+/// it was prepared rather than stalling behind CPU detiling or newer textures.
 static OUT: (Mutex<OutState>, Condvar) = (
-    Mutex::new(OutState { next_seq: 0, in_flight: BTreeSet::new() }),
+    Mutex::new(OutState {
+        next_seq: 0,
+        in_flight: BTreeSet::new(),
+        submitted_in_flight: BTreeSet::new(),
+    }),
     Condvar::new(),
 );
 /// Fast lock-free count of `OUT.in_flight.len()`.
 static OUT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Fast lock-free count of `OUT.submitted_in_flight.len()`.
+static SUBMITTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the latest in-flight upload sequence number (`0` if none are active)
-/// for [`land_through`].
+/// Returns the latest copy-queue-submitted in-flight upload sequence number
+/// (`0` if none are actively executing on the copy engine) for [`land_through`].
 pub(crate) fn snapshot() -> u64 {
-    if OUT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if SUBMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
     let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    if out.in_flight.is_empty() { 0 } else { out.next_seq }
+    out.submitted_in_flight.last().copied().unwrap_or(0)
+}
+
+fn mark_submitted(jobs: &[Arc<Job>]) {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0u64;
+    for job in jobs {
+        let seq = job.seq.load(Relaxed);
+        if seq != 0 && out.submitted_in_flight.insert(seq) {
+            added += 1;
+        }
+    }
+    if added > 0 {
+        SUBMITTED_COUNT.fetch_add(added, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn finish_out(jobs: &[Arc<Job>]) {
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
     for job in jobs {
         let seq = job.seq.load(Relaxed);
-        if seq != 0 && out.in_flight.remove(&seq) {
-            OUT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if seq != 0 {
+            if out.in_flight.remove(&seq) {
+                OUT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+            if out.submitted_in_flight.remove(&seq) {
+                SUBMITTED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     OUT.1.notify_all();
-}
-
-/// Uploads sent and not finished yet ([`OUT`]).
-pub(crate) fn outstanding() -> u64 {
-    OUT_COUNT.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Submissions about to be sent whose pending textures were noted, by the
-/// host fence value behind them: the host-copy serials their lists use
-/// ([`note_pending`]), taken by [`send_parts_as`]'s call ([`take_pending`]).
-static PENDING_TEXTURES: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
-/// Most submissions noted and not sent: past it the oldest is forgotten and
-/// its submission takes the global wait.
-const PENDING_MOST: usize = 64;
-
-/// Notes that the submission behind host fence `value` may use the host
-/// copies `serials` (sorted, without repeats; `crate::host::Host::submit`
-/// notes them before it hands the submission to the queue).
-pub(crate) fn note_pending(value: u64, serials: Vec<u64>) {
-    let mut pending = PENDING_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.len() >= PENDING_MOST {
-        pending.remove(0);
-    }
-    pending.push((value, serials));
-}
-
-/// The pending textures [`note_pending`] noted for `value`, if they are
-/// still there; takes them.
-pub(crate) fn take_pending(value: u64) -> Option<Vec<u64>> {
-    let mut pending = PENDING_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let at = pending.iter().position(|(v, _)| *v == value)?;
-    Some(pending.remove(at).1)
-}
-
-/// The bytes one upload on its way holds.
-fn job_bytes(job: &Job) -> u64 {
-    job.staging.read as u64
-}
-
-/// Splits the uploads on their way, as `(serial, bytes)`, into those
-/// `pending` (sorted) names and those it does not: `(named, absent, absent
-/// bytes)`. What the narrowed wait ([`land_serials`]) can leave behind.
-fn split_pending(way: impl Iterator<Item = (u64, u64)>, pending: &[u64]) -> (u64, u64, u64) {
-    let (mut named, mut absent, mut absent_bytes) = (0, 0, 0);
-    for (serial, bytes) in way {
-        if pending.binary_search(&serial).is_ok() {
-            named += 1;
-        } else {
-            absent += 1;
-            absent_bytes += bytes;
-        }
-    }
-    (named, absent, absent_bytes)
-}
-
-/// The uploads on their way that `pending` (sorted) names and those it does
-/// not, and the bytes of the latter: [`split_pending`] of [`ON_THEIR_WAY`].
-fn on_their_way(pending: &[u64]) -> (u64, u64, u64) {
-    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    split_pending(way.iter().map(|(serial, job)| (*serial, job_bytes(job))), pending)
 }
 
 /// The bytes on their way at most ([`MOST`]).
@@ -320,29 +270,8 @@ pub(crate) fn land_us() -> u64 {
 }
 
 /// Since the start: submissions that waited ([`land`]), the microseconds, and
-/// those of them by whose end everything on its way was there. With
-/// [`serial_wait`] the narrowed wait ([`land_serials`]) counts here too, and
-/// "everything" is every pending texture ([`note_pending`]).
+/// those of them by whose end everything on its way was there.
 pub(crate) static LANDED_FOR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// Since the start, of the narrowed waits ([`land_serials`]): submissions,
-/// microseconds waited, uploads on their way when the wait began, of those
-/// absent from the submission's pending textures, still on their way when
-/// the wait ended, the bytes of those absent, and submissions whose pending
-/// set was known and held nothing on its way at all.
-pub(crate) static LANDED_SERIAL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-
-/// Since the start, of the batches whose lists were all left out
-/// (`VICTORY_SKIP_EMPTY_LISTS`), which run nothing on the card: those that
-/// skipped the wait ([`serial_wait`]), the uploads they left on their way,
-/// their bytes; those that took the global wait instead (the switch off,
-/// [`land`]) and the microseconds it spent; and those with nothing on its
-/// way to wait for.
-pub(crate) static LANDED_EMPTY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// The frame whose share of [`land_us`] was spent ([`LANDED_FOR`]), and the
-/// microseconds spent in it by the submissions that waited.
-static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Microseconds of a frame's `most` that are left after `spent` of frame
 /// `of`, at frame `frame`.
@@ -350,85 +279,42 @@ fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
     if frame == of { most.saturating_sub(spent) } else { most }
 }
 
-/// What a submission's wait is, from the switch, whether every list of the
-/// batch was left out, and its pending textures (when they are known).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Wait {
-    /// The global wait, as before the switch: every upload on its way.
-    Global,
-    /// Only the pending textures' serials ([`wait_for_serials`]).
-    Serials,
-    /// Nothing: an elided batch, or no texture on its way that the
-    /// submission can use.
-    Skip,
-}
-
-/// [`Wait`] for a submission: the switch off is the global wait, as before;
-/// on, a fully elided batch waits for nothing (it runs nothing on the card),
-/// a submission whose pending textures are known waits for those, and one
-/// whose pending textures are not known takes the global wait.
-pub(crate) fn plan(on: bool, empty: bool, pending: Option<&[u64]>) -> Wait {
-    if !on {
-        return Wait::Global;
-    }
-    if empty || pending.is_some_and(<[u64]>::is_empty) {
-        return Wait::Skip;
-    }
-    match pending {
-        Some(_) => Wait::Serials,
-        None => Wait::Global,
-    }
-}
-
-/// What the wait of a submission does: [`plan`] for the switch and its
-/// pending textures ([`take_pending`]), then the wait itself (narrowed by
-/// `ahead_seq` on the global fallback).
-pub(crate) fn land_submission_through(empty: bool, pending: Option<&[u64]>, ahead_seq: u64) {
-    match plan(serial_wait(), empty, pending) {
-        Wait::Global if empty => {
-            let began = std::time::Instant::now();
-            land_through(ahead_seq);
-            LANDED_EMPTY[3].fetch_add(1, Relaxed);
-            LANDED_EMPTY[4].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        }
-        Wait::Global => land_through(ahead_seq),
-        Wait::Serials => land_serials(pending.unwrap_or_default()),
-        Wait::Skip => {
-            let on_way = outstanding();
-            if empty {
-                if on_way == 0 {
-                    LANDED_EMPTY[5].fetch_add(1, Relaxed);
-                } else {
-                    LANDED_EMPTY[0].fetch_add(1, Relaxed);
-                    LANDED_EMPTY[1].fetch_add(on_way, Relaxed);
-                    LANDED_EMPTY[2].fetch_add(on_their_way(&[]).2, Relaxed);
-                }
-            } else {
-                LANDED_SERIAL[6].fetch_add(1, Relaxed);
-            }
-            log_serial_wait();
-        }
-    }
-}
-
 /// Called before a submission is handed to the card: the uploads on their
 /// way land first, for as long as the frame's share lasts ([`land_us`]), so
 /// the slots that wait for them show their texture when the submission's
-/// draws read them.
+/// draws read them. An upload takes 0.3 ms from its asking in the mean, and
+/// the passes ask for them while the lists are recorded, so most are there
+/// by now; those still on their way are the slots that show the stand-in for
+/// a frame. (401,523 of the 415,000 slots shown after their upload in
+/// play-20261128-164643-fast-softpages showed it meanwhile, 0.48 frames in
+/// the mean.)
 /// Waits for uploads with sequence `<= target_seq` (those already queued when
 /// the submission was prepared) within the frame's [`land_us`] budget, without
 /// stalling behind newer uploads enqueued by `victory-textures` after handoff.
 pub(crate) fn land_through(target_seq: u64) {
+    land_through_with_headroom(target_seq, || true);
+}
+
+/// Starvation-aware [`land_through`]: waits for copy-queue-submitted uploads
+/// with sequence `<= target_seq` in short 250 us slices, re-checking
+/// `has_headroom()` on each slice so `victory-send` never lets the graphics GPU
+/// run dry while waiting for best-effort texture landings.
+pub(crate) fn land_through_with_headroom(target_seq: u64, has_headroom: impl Fn() -> bool) {
     let most = land_us();
-    if most == 0 || target_seq == 0 || outstanding() == 0 {
+    if most == 0
+        || target_seq == 0
+        || SUBMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        || !has_headroom()
+    {
         return;
     }
     {
         let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+        if !out.submitted_in_flight.first().is_some_and(|&min| min <= target_seq) {
             return;
         }
     }
+    static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let frame = crate::frame::current();
     let left = land_left(most, frame, SPENT[0].load(Relaxed), SPENT[1].load(Relaxed));
     if left == 0 {
@@ -436,101 +322,31 @@ pub(crate) fn land_through(target_seq: u64) {
     }
     let began = std::time::Instant::now();
     let _waits = crate::timeline::span("a submission waits for textures on their way");
-    let there = wait_through(target_seq, began + std::time::Duration::from_micros(left));
+    let there = wait_through(target_seq, began + std::time::Duration::from_micros(left), &has_headroom);
     let took = began.elapsed().as_micros() as u64;
-    spend(frame, took);
-    LANDED_FOR[0].fetch_add(1, Relaxed);
-    LANDED_FOR[1].fetch_add(took, Relaxed);
-    LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
-}
-
-/// The frame `frame`'s wait so far is `took` ([`land_left`]).
-fn spend(frame: u64, took: u64) {
     if SPENT[0].swap(frame, Relaxed) == frame {
         SPENT[1].fetch_add(took, Relaxed);
     } else {
         SPENT[1].store(took, Relaxed);
     }
-}
-
-/// [`land`] narrowed to the host copies `pending` names (sorted, without
-/// repeats): waits only until those are no longer on their way, promoting any
-/// still queued to the front of the uploads, and counts what it leaves
-/// behind (the uploads absent from `pending`, and their bytes). A submission
-/// that samples or shows none of them has nothing to wait for.
-pub(crate) fn land_serials(pending: &[u64]) {
-    let most = land_us();
-    if most == 0 || outstanding() == 0 {
-        return;
-    }
-    let frame = crate::frame::current();
-    let left = land_left(most, frame, SPENT[0].load(Relaxed), SPENT[1].load(Relaxed));
-    if left == 0 {
-        return;
-    }
-    let (named, absent, absent_bytes) = on_their_way(pending);
-    let began = std::time::Instant::now();
-    let _waits = crate::timeline::span("a submission waits for its textures on their way");
-    let there = wait_for_sorted(pending, began + std::time::Duration::from_micros(left));
-    let took = began.elapsed().as_micros() as u64;
-    spend(frame, took);
     LANDED_FOR[0].fetch_add(1, Relaxed);
     LANDED_FOR[1].fetch_add(took, Relaxed);
     LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
-    let left_on_their_way = on_their_way(pending).1;
-    LANDED_SERIAL[0].fetch_add(1, Relaxed);
-    LANDED_SERIAL[1].fetch_add(took, Relaxed);
-    LANDED_SERIAL[2].fetch_add(named + absent, Relaxed);
-    LANDED_SERIAL[3].fetch_add(absent, Relaxed);
-    LANDED_SERIAL[4].fetch_add(left_on_their_way, Relaxed);
-    LANDED_SERIAL[5].fetch_add(absent_bytes, Relaxed);
-    log_serial_wait();
 }
 
-/// Since the start, for the narrowed waits and the elided batches: what they
-/// waited for and what they left on its way (empty: nothing new).
-fn log_serial_wait() {
-    let narrowed = LANDED_SERIAL[0].load(Relaxed);
-    if narrowed <= 4 || narrowed.is_multiple_of(2_000) {
-        let us = LANDED_SERIAL[1].load(Relaxed);
-        tracing::info!(
-            "submissions wait for their own textures on their way (VICTORY_TEXTURE_SERIAL_WAIT=1), since the start: {narrowed}, \
-             {:.1} ms from a submission's wait until it began in the mean, {} uploads on its way then, {} of them absent from its \
-             pending textures ({} MB) and {} of those still on its way when the wait ended; {} submissions whose pending textures \
-             were all there already",
-            us as f64 / narrowed.max(1) as f64 / 1e3,
-            LANDED_SERIAL[2].load(Relaxed),
-            LANDED_SERIAL[3].load(Relaxed),
-            LANDED_SERIAL[5].load(Relaxed) >> 20,
-            LANDED_SERIAL[4].load(Relaxed),
-            LANDED_SERIAL[6].load(Relaxed)
-        );
-    }
-    let elided = LANDED_EMPTY[0].load(Relaxed);
-    if elided > 0 && elided.is_multiple_of(500) {
-        tracing::info!(
-            "batches whose lists were all left out wait for no texture (VICTORY_TEXTURE_SERIAL_WAIT=1), since the start: {elided} \
-             skipped with {} uploads ({} MB) left on their way; {} such batches with nothing on its way; with the switch off {} \
-             waited for them, {} ms in all",
-            LANDED_EMPTY[1].load(Relaxed),
-            LANDED_EMPTY[2].load(Relaxed) >> 20,
-            LANDED_EMPTY[5].load(Relaxed),
-            LANDED_EMPTY[3].load(Relaxed),
-            LANDED_EMPTY[4].load(Relaxed) / 1_000
-        );
-    }
-}
-
-/// Waits until every in-flight job with sequence `<= target_seq` has completed,
-/// or until `until`; whether all such jobs completed.
-fn wait_through(target_seq: u64, until: std::time::Instant) -> bool {
+/// Waits until every copy-queue-submitted job with sequence `<= target_seq` has
+/// completed, `has_headroom()` turns false, or `until` is reached; returns
+/// whether all such jobs completed.
+fn wait_through(target_seq: u64, until: std::time::Instant, has_headroom: &dyn Fn() -> bool) -> bool {
+    const SLICE: std::time::Duration = std::time::Duration::from_micros(250);
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    while out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+    while out.submitted_in_flight.first().is_some_and(|&min| min <= target_seq) {
         let now = std::time::Instant::now();
-        if now >= until {
+        if now >= until || !has_headroom() {
             return false;
         }
-        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+        let step = (until - now).min(SLICE);
+        out = OUT.1.wait_timeout(out, step).unwrap_or_else(|e| e.into_inner()).0;
     }
     true
 }
@@ -549,47 +365,27 @@ pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
     true
 }
 
-/// Waits until no job the `asked` names is on its way (promoting those still
-/// queued to the front of [`QUEUE`]), or until `until`; whether none is.
-fn wait_until_gone(asked: impl Fn(u64) -> bool, until: std::time::Instant) -> bool {
-    {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        if !way.iter().any(|(s, _)| asked(*s)) {
-            return true;
-        }
-    }
-    // Promote any matching queued jobs to the front so upload workers pick them
-    // up immediately ahead of unrelated world textures.
-    {
-        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() > 1 {
-            let mut urgent = Vec::new();
-            let mut i = 0;
-            while i < queue.len() {
-                if asked(queue[i].copy.serial) {
-                    if let Some(job) = queue.remove(i) {
-                        urgent.push(job);
-                    }
-                } else {
-                    i += 1;
+/// Promotes any queued upload jobs matching `serials` to the front of [`QUEUE`]
+/// so upload workers pick them up immediately ahead of unrelated world textures.
+fn promote_serials(serials: &[u64]) {
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() > 1 {
+        let mut urgent = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            if serials.contains(&queue[i].copy.serial) {
+                if let Some(job) = queue.remove(i) {
+                    urgent.push(job);
                 }
+            } else {
+                i += 1;
             }
-            for job in urgent.into_iter().rev() {
-                queue.push_front(job);
-            }
-            QUEUE.1.notify_all();
         }
-    }
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    while way.iter().any(|(s, _)| asked(*s)) {
-        let now = std::time::Instant::now();
-        if now >= until {
-            return false;
+        for job in urgent.into_iter().rev() {
+            queue.push_front(job);
         }
-        let wait = (until - now).min(std::time::Duration::from_millis(5));
-        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+        QUEUE.1.notify_all();
     }
-    true
 }
 
 /// Waits only until the specific host-texture `serials` are no longer pending
@@ -600,16 +396,22 @@ pub(crate) fn wait_for_serials(serials: &[u64], until: std::time::Instant) -> bo
     if serials.is_empty() {
         return true;
     }
-    wait_until_gone(|serial| serials.contains(&serial), until)
-}
-
-/// [`wait_for_serials`] for `serials` sorted and without repeats, as
-/// [`land_serials`] takes them.
-fn wait_for_sorted(serials: &[u64], until: std::time::Instant) -> bool {
-    if serials.is_empty() {
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if !way.iter().any(|(s, _)| serials.contains(s)) {
         return true;
     }
-    wait_until_gone(|serial| serials.binary_search(&serial).is_ok(), until)
+    drop(way);
+    promote_serials(serials);
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while way.iter().any(|(s, _)| serials.contains(s)) {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -619,10 +421,11 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    promote_serials(&[copy.serial]);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -664,11 +467,48 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
         .map(|q| &q.0)
 }
 
-struct Worker {
-    queue: ID3D12CommandQueue,
+struct CopySlot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+}
+
+impl CopySlot {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            Ok(Self { allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+        }
+    }
+
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
+        // SAFETY: this worker owns the allocator and list, and its previous
+        // batch on this slot has completed.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            for job in jobs {
+                job.record(&self.list);
+            }
+            self.list.Close()?;
+            self.list.cast()
+        }
+    }
+}
+
+struct PendingBatch {
+    slot: usize,
+    value: u64,
+    jobs: Vec<Arc<Job>>,
+}
+
+struct Worker {
+    queue: ID3D12CommandQueue,
+    slots: [CopySlot; 2],
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
@@ -676,25 +516,55 @@ unsafe impl Send for Worker {}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+        Ok(Worker { queue, slots: [CopySlot::new(device)?, CopySlot::new(device)?] })
+    }
+
+    fn finish_pending(&self, pending: PendingBatch) {
+        let fence = &self.slots[pending.slot].fence;
+        // SAFETY: the jobs hold the copy resources until this worker confirms
+        // its fence.
+        let waited: windows::core::Result<()> = (|| unsafe {
+            if fence.GetCompletedValue() < pending.value {
+                fence.SetEventOnCompletion(pending.value, windows::Win32::Foundation::HANDLE::default())?;
+            }
+            verify_copy_fence(pending.value, fence.GetCompletedValue())
+        })();
+        match waited {
+            Ok(()) => finish(pending.jobs),
+            Err(e) => {
+                tracing::warn!(error = %e, textures = pending.jobs.len(), fence = pending.value, "uploads ahead did not run");
+                abort_jobs(pending.jobs);
+            }
         }
     }
 
     fn work(mut self) {
         crate::cores::keep_helper_on_fast_cores("uploads-ahead");
-        let mut value = 0;
+        let mut value = 0u64;
+        let mut next_slot = 0usize;
+        let mut pending: Option<PendingBatch> = None;
         loop {
+            // Reap an already-completed copy batch without blocking so its
+            // textures become visible as early as possible.
+            if let Some(ref p) = pending {
+                // SAFETY: live fence of this worker's copy slot.
+                if unsafe { self.slots[p.slot].fence.GetCompletedValue() } >= p.value {
+                    let done = pending.take().unwrap();
+                    self.finish_pending(done);
+                }
+            }
             let mut jobs = Vec::new();
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                if queue.is_empty() {
+                    if let Some(done) = pending.take() {
+                        drop(queue);
+                        self.finish_pending(done);
+                        continue;
+                    }
+                    while queue.is_empty() {
+                        queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
@@ -704,7 +574,19 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            // CPU detile/refresh runs concurrently with any in-flight GPU copy
+            // batch on the other `CopySlot`. Poll the previous batch's fence
+            // before each job so completed GPU copies are reaped immediately
+            // instead of staying stuck in `OUT.submitted_in_flight` across the
+            // entire multi-ms CPU detile loop.
             for job in &jobs {
+                if let Some(ref p) = pending {
+                    // SAFETY: live fence of this worker's copy slot.
+                    if unsafe { self.slots[p.slot].fence.GetCompletedValue() } >= p.value {
+                        let done = pending.take().unwrap();
+                        self.finish_pending(done);
+                    }
+                }
                 job.staging.refresh();
             }
             let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
@@ -716,9 +598,16 @@ impl Worker {
             if staged.is_empty() {
                 continue;
             }
+            let slot_idx = next_slot;
+            next_slot ^= 1;
             value += 1;
-            match self.copy(&staged, value) {
-                Ok(()) => finish(staged),
+            match self.submit_batch(slot_idx, &staged, value) {
+                Ok(()) => {
+                    let prev = pending.replace(PendingBatch { slot: slot_idx, value, jobs: staged });
+                    if let Some(done) = prev {
+                        self.finish_pending(done);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, textures = staged.len(), fence = value, "uploads ahead did not run");
                     abort_jobs(staged);
@@ -727,38 +616,22 @@ impl Worker {
         }
     }
 
-    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
-        // SAFETY: this worker owns the allocator and list, and its previous
-        // batch has completed.
-        unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
-            }
-            self.list.Close()?;
-            self.list.cast()
-        }
-    }
-
-    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        let list = self.record_batch(jobs).or_else(|error| {
+    fn submit_batch(&mut self, slot_idx: usize, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        let list = self.slots[slot_idx].record_batch(jobs).or_else(|error| {
             // Nothing was submitted yet; a list that failed Close cannot be reset.
             let host = crate::host::host().ok_or_else(|| error.clone())?;
             // SAFETY: querying the existing device before retrying on it.
             unsafe { host.device.GetDeviceRemovedReason()? };
             tracing::warn!(%error, "retrying background texture upload with a new copy list");
-            *self = Self::new(&host.device, self.queue.clone())?;
-            self.record_batch(jobs)
+            self.slots[slot_idx] = CopySlot::new(&host.device)?;
+            self.slots[slot_idx].record_batch(jobs)
         })?;
-        // SAFETY: the jobs hold the copy resources until this worker confirms
-        // its fence.
+        mark_submitted(jobs);
+        // SAFETY: the jobs hold the copy resources until `finish_pending` confirms
+        // this slot's fence.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
-            verify_copy_fence(value, self.fence.GetCompletedValue())?;
+            self.queue.Signal(&self.slots[slot_idx].fence, value)?;
         }
         Ok(())
     }
@@ -895,88 +768,28 @@ mod tests {
 
     #[test]
     fn wait_through_ignores_newer_enqueued_uploads() {
-        let mut s = OutState { next_seq: 0, in_flight: BTreeSet::new() };
+        let mut s = OutState {
+            next_seq: 0,
+            in_flight: BTreeSet::new(),
+            submitted_in_flight: BTreeSet::new(),
+        };
         s.next_seq += 1;
         let seq1 = s.next_seq;
         s.in_flight.insert(seq1);
+        s.submitted_in_flight.insert(seq1);
         s.next_seq += 1;
         let seq2 = s.next_seq;
         s.in_flight.insert(seq2);
+        // Queued-only `seq2` does not appear in `submitted_in_flight` until submitted.
+        assert_eq!(s.submitted_in_flight.last().copied(), Some(seq1));
+        s.submitted_in_flight.insert(seq2);
         // Snapshot at `seq1` still waits while `seq1` is in flight.
-        assert!(s.in_flight.first().is_some_and(|&min| min <= seq1));
+        assert!(s.submitted_in_flight.first().is_some_and(|&min| min <= seq1));
         // Once `seq1` finishes, `seq1` snapshot is satisfied even while `seq2` remains active.
         s.in_flight.remove(&seq1);
-        assert!(!s.in_flight.first().is_some_and(|&min| min <= seq1));
-        assert!(s.in_flight.first().is_some_and(|&min| min <= seq2));
-    }
-
-    /// `VICTORY_TEXTURE_SERIAL_WAIT=0`: every submission takes the global
-    /// wait, as before the switch, whatever its pending textures are.
-    #[test]
-    fn the_switch_off_keeps_the_global_wait() {
-        assert_eq!(plan(false, false, None), Wait::Global);
-        assert_eq!(plan(false, false, Some(&[7, 9])), Wait::Global);
-        assert_eq!(plan(false, true, None), Wait::Global);
-        assert_eq!(plan(false, true, Some(&[])), Wait::Global);
-        assert_eq!(plan(false, true, Some(&[7])), Wait::Global);
-    }
-
-    /// `VICTORY_TEXTURE_SERIAL_WAIT=1`: a submission whose pending textures
-    /// are known waits for those, and one whose pending textures are not
-    /// known takes the global wait as before.
-    #[test]
-    fn the_switch_on_waits_for_the_pending_textures() {
-        assert_eq!(plan(true, false, Some(&[7, 9])), Wait::Serials);
-        assert_eq!(plan(true, false, None), Wait::Global);
-    }
-
-    /// A batch whose lists were all left out runs nothing on the card, so no
-    /// upload's copy has to land before its fence: with the switch on it
-    /// waits for nothing, whatever its pending textures say.
-    #[test]
-    fn an_elided_batch_is_not_waited_for() {
-        assert_eq!(plan(true, true, None), Wait::Skip);
-        assert_eq!(plan(true, true, Some(&[])), Wait::Skip);
-        assert_eq!(plan(true, true, Some(&[7])), Wait::Skip);
-        // A submission that names no texture at all has nothing to wait for
-        // either.
-        assert_eq!(plan(true, false, Some(&[])), Wait::Skip);
-    }
-
-    /// What the narrowed wait may leave behind: the uploads its pending
-    /// textures do not name, and their bytes.
-    #[test]
-    fn only_the_pending_textures_are_waited_for() {
-        let way = [(11u64, 100u64), (12, 200), (13, 300), (14, 400)];
-        assert_eq!(split_pending(way.iter().copied(), &[12, 13]), (2, 2, 500));
-        assert_eq!(split_pending(way.iter().copied(), &[]), (0, 4, 1_000));
-        assert_eq!(split_pending(way.iter().copied(), &[11, 12, 13, 14]), (4, 0, 0));
-        assert_eq!(split_pending(way.iter().copied(), &[5, 11]), (1, 3, 900));
-    }
-
-    /// A wait that names nothing on its way returns at once (an empty pending
-    /// set, or one whose textures have landed already).
-    #[test]
-    fn a_wait_that_names_nothing_returns_at_once() {
-        let now = std::time::Instant::now();
-        assert!(wait_for_serials(&[], now));
-        assert!(wait_for_serials(&[u64::MAX], now));
-        assert!(wait_for_sorted(&[], now));
-        assert!(wait_for_sorted(&[u64::MAX], now));
-    }
-
-    /// The pending textures are noted and taken by the fence value they are
-    /// noted for, once.
-    #[test]
-    fn pending_textures_are_taken_by_their_fence_value() {
-        let value = u64::MAX / 3;
-        assert_eq!(take_pending(value), None);
-        note_pending(value, vec![3, 5]);
-        note_pending(value + 1, vec![9]);
-        assert_eq!(take_pending(value), Some(vec![3, 5]));
-        assert_eq!(take_pending(value), None, "taken once");
-        assert_eq!(take_pending(value + 1), Some(vec![9]));
-        assert_eq!(take_pending(value + 2), None, "never noted");
+        s.submitted_in_flight.remove(&seq1);
+        assert!(!s.submitted_in_flight.first().is_some_and(|&min| min <= seq1));
+        assert!(s.submitted_in_flight.first().is_some_and(|&min| min <= seq2));
     }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of

@@ -14,9 +14,16 @@ pub fn lds_bounds_on() -> bool {
     *ON.get_or_init(|| lds_bounds_value(std::env::var("VICTORY_LDS_BOUNDS").ok().as_deref()))
 }
 
+/// `VICTORY_LDS_NATIVE_OOB=1` skips software LDS bounds checks on RDNA hardware
+/// for 512-byte-aligned title-only allocations (off by default to avoid LLVM IR
+/// out-of-bounds GEP UB in the host shader compiler).
+fn lds_native_oob_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_NATIVE_OOB").is_some_and(|v| v == "1"))
+}
+
 /// True only when the user explicitly set `VICTORY_LDS_BOUNDS` to a non-`"0"`
-/// value, forcing software LDS bounds checks even on RDNA hardware whose
-/// out-of-range LDS hardware semantics match the console's.
+/// value, forcing software LDS bounds checks even when native OOB is enabled.
 pub fn lds_bounds_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FORCED.get_or_init(|| {
@@ -470,7 +477,8 @@ impl<'a> Lower<'a> {
         // (RDNA 2) when no translator-private LDS dwords sit behind the title's
         // allocation and the size is an exact 512-byte (128-dword) hardware
         // allocation multiple.
-        let rdna_native_oob = host_rdna() != 0
+        let rdna_native_oob = lds_native_oob_on()
+            && host_rdna() != 0
             && !lds_bounds_forced()
             && self.s.lds_dwords == self.s.title_lds_dwords
             && self.s.title_lds_dwords > 0

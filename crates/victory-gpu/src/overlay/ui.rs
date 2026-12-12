@@ -8441,19 +8441,12 @@ pub(crate) mod tests {
         let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
         assert_eq!((jump.keys.as_str(), jump.state), ("Unbound", BindingState::Unbound));
 
-        // Extended keys (F1–F12, Ins/Del/Home/End/PgUp/PgDn) now have friendly names.
-        let mut f1_key = Bindings::built_in();
-        f1_key.set(BindAction::Jump, vec![0x70]);
-        let rows = binding_rows(&f1_key, None);
-        let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
-        assert_eq!(jump.keys, "F1");
-
         // A key the prompts have no picture for is still named, by its code.
         let mut unnamed = Bindings::built_in();
-        unnamed.set(BindAction::Jump, vec![0x87]);
+        unnamed.set(BindAction::Jump, vec![0x70]);
         let rows = binding_rows(&unnamed, None);
         let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
-        assert_eq!(jump.keys, "0x87");
+        assert_eq!(jump.keys, "0x70");
     }
 
     /// Every HUD style and every drawer tab builds cleanly without panicking.

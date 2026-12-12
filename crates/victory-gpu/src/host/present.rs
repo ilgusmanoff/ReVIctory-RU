@@ -1,7 +1,6 @@
 //! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
-use windows::Win32::Foundation::CloseHandle;
 
 pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
@@ -13,14 +12,31 @@ pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-pub(super) const BUFFERS: u32 = 4;
+pub(super) const BUFFERS: u32 = 3;
+
+fn plain_swapchain_buffers() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_SWAPCHAIN_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(6)
+            .clamp(3, 8)
+    })
+}
 
 /// Microseconds spent inside `IDXGISwapChain::Present` since the last meter
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_US_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) fn record_present_us(us: u64) {
     PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    PRESENT_US_TOTAL.fetch_add(us, Ordering::Relaxed);
+}
+
+pub(super) fn present_us_total() -> u64 {
+    PRESENT_US_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Appends a compact per-reason breakdown ` (reason=N, ...)` for non-zero
@@ -67,6 +83,7 @@ pub(super) struct Presenter {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: DXGI_FORMAT,
+    pub(super) buffer_count: u32,
     pub(super) copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -90,143 +107,20 @@ pub(super) struct Presenter {
     /// HDR10 (`VICTORY_HDR10`): the swap chain's colour space and the
     /// monitor it is on ([`crate::hdr::Output`]).
     pub(super) hdr: crate::hdr::Output,
-    /// The frame-latency waitable swap chain (`VICTORY_WAITABLE_SWAPCHAIN`):
-    /// the object waited for before each frame's back buffer. `None` when the
-    /// flag could not be used (the swap chain is then made exactly as before).
-    pub(super) waitable: Option<Waitable>,
+    /// Waitable frame-latency handle for plain DXGI swap chains (`SetMaximumFrameLatency(3)`),
+    /// waited on `victory-submit` so `Present()` on `victory-send` returns non-blocking.
+    pub(super) waitable: Option<HANDLE>,
 }
 
-/// The frame-latency waitable object of a swap chain made with
-/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, and the maximum frame
-/// latency it was set to. The handle is ours (`GetFrameLatencyWaitableObject`
-/// gives the caller one to close), closed once when the presenter goes.
-pub(super) struct Waitable {
-    object: HANDLE,
-    /// For the log line.
-    latency: u32,
-}
-
-impl Drop for Waitable {
+impl Drop for Presenter {
     fn drop(&mut self) {
-        if self.object.is_invalid() {
-            return;
-        }
-        // SAFETY: the handle `GetFrameLatencyWaitableObject` returned, closed
-        // once here, as the API asks.
-        let _ = unsafe { CloseHandle(self.object) };
-    }
-}
-
-impl Waitable {
-    /// Sets the swap chain's maximum frame latency and takes its waitable
-    /// object. Fails if the swap chain was not made with the flag, or the
-    /// driver refuses either call (the caller then makes it again without).
-    fn new(swap_chain: &IDXGISwapChain3, latency: u32) -> windows::core::Result<Self> {
-        let chain: IDXGISwapChain2 = swap_chain.cast()?;
-        // SAFETY: our live swap chain, made with the frame-latency waitable
-        // flag; both calls only touch it.
-        let object = unsafe {
-            chain.SetMaximumFrameLatency(latency)?;
-            chain.GetFrameLatencyWaitableObject()
-        };
-        if object.is_invalid() {
-            return Err(windows::core::Error::from(
-                windows::Win32::Foundation::E_FAIL,
-            ));
-        }
-        Ok(Self { object, latency })
-    }
-
-    /// Waits until the swap chain can take another frame: `true` at once when
-    /// it has room (the waitable object is signaled for a frame), `false` when
-    /// the bounded wait ran out (the display is not keeping up, or the device
-    /// is gone): the frame presents anyway, and a note is logged once.
-    fn wait(&self) -> bool {
-        // SAFETY: a live waitable object of our swap chain.
-        let result = unsafe { WaitForSingleObject(self.object, WAITABLE_TIMEOUT_MS) };
-        if result == WAIT_OBJECT_0 {
-            return true;
-        }
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                ?result,
-                timeout_ms = WAITABLE_TIMEOUT_MS,
-                "the waitable swap chain did not make room for the frame in time; presenting anyway"
-            )
-        });
-        false
-    }
-}
-
-/// [`crate::pacing::WAITABLE_TIMEOUT`] in the milliseconds `WaitForSingleObject`
-/// takes.
-const WAITABLE_TIMEOUT_MS: u32 = crate::pacing::WAITABLE_TIMEOUT.as_millis() as u32;
-
-/// `VICTORY_WAITABLE_SWAPCHAIN` (on unless `0`): make the plain DXGI swap
-/// chain with the frame-latency waitable flag and set its maximum frame
-/// latency, then wait for its waitable object before each frame's back buffer
-/// instead of blocking inside `Present`. FFX's and Streamline's proxy swap
-/// chains pace their own presents and are left alone. A swap chain or driver
-/// that does not take the flag is made again without it, exactly as before.
-fn waitable_swapchain() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        waitable_default(std::env::var("VICTORY_WAITABLE_SWAPCHAIN").ok().as_deref())
-    })
-}
-
-/// [`waitable_swapchain`]'s rule: on unless `VICTORY_WAITABLE_SWAPCHAIN=0`.
-/// Pure, for the test.
-fn waitable_default(value: Option<&str>) -> bool {
-    value != Some("0")
-}
-
-/// The plain DXGI swap chain for [`Host::presenter`]: made with the
-/// frame-latency waitable flag when `waitable` asks for it and the swap chain
-/// takes it, else exactly as before. A driver without the flag costs nothing
-/// beyond the one failed creation, and `VICTORY_WAITABLE_SWAPCHAIN=0` skips it
-/// from the start.
-fn plain_swap_chain(
-    factory: &IDXGIFactory2,
-    hwnd: HWND,
-    desc: &DXGI_SWAP_CHAIN_DESC1,
-    queue: &ID3D12CommandQueue,
-    waitable: bool,
-) -> windows::core::Result<(IDXGISwapChain3, Option<Waitable>)> {
-    if waitable {
-        match swap_chain_with_waitable(factory, hwnd, desc, queue) {
-            Ok(made) => return Ok(made),
-            Err(error) => tracing::warn!(
-                %error,
-                "the swap chain or the driver took no frame-latency waitable object; presenting as before (VICTORY_WAITABLE_SWAPCHAIN=0 turns it off from the start)"
-            ),
+        if let Some(h) = self.waitable.take()
+            && !h.is_invalid()
+        {
+            // SAFETY: handle returned by `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
         }
     }
-    // SAFETY: plain swap-chain creation for our window and queue.
-    let swap_chain = unsafe { factory.CreateSwapChainForHwnd(queue, hwnd, desc, None, None) }
-        .and_then(|sc| sc.cast::<IDXGISwapChain3>())?;
-    Ok((swap_chain, None))
-}
-
-/// [`plain_swap_chain`] with the frame-latency waitable flag: the swap chain
-/// made with it, and its waitable object with the maximum frame latency set
-/// ([`crate::pacing::latency_for`]). `Err` if the swap chain or the driver
-/// refuses any of it (the caller then makes it again without the flag).
-fn swap_chain_with_waitable(
-    factory: &IDXGIFactory2,
-    hwnd: HWND,
-    desc: &DXGI_SWAP_CHAIN_DESC1,
-    queue: &ID3D12CommandQueue,
-) -> windows::core::Result<(IDXGISwapChain3, Option<Waitable>)> {
-    let mut with_waitable = *desc;
-    with_waitable.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-    // SAFETY: plain swap-chain creation for our window and queue.
-    let swap_chain =
-        unsafe { factory.CreateSwapChainForHwnd(queue, hwnd, &with_waitable, None, None) }
-            .and_then(|sc| sc.cast::<IDXGISwapChain3>())?;
-    let waitable = Waitable::new(&swap_chain, crate::pacing::latency_for(BUFFERS))?;
-    Ok((swap_chain, Some(waitable)))
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -537,16 +431,13 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             super::prep_phase_line(frames);
             late_line(frames);
-            pipelining::line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
-            super::async_sched::line(frames);
             rec::line(frames);
             skip_empty_line(frames);
             joints::line(frames);
             crate::queues::line(frames);
-            crate::async_compute::line(frames);
             crate::finals::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
@@ -896,6 +787,8 @@ fn finish_present(
             p.panel.set_generation(fg.rate());
         }
         p.panel.frame(p.meter.line_due_at(finished_at), finished_at);
+    } else {
+        p.panel.log_present_if_enabled(finished_at);
     }
     p.meter.record_present_at(p.hwnd, status, finished_at)
 }
@@ -910,11 +803,19 @@ const fn can_defer_present(presenting_ahead: bool, has_framegen: bool, has_dlss_
     presenting_ahead && !has_framegen && !has_dlss_fg
 }
 
-/// Completes the previous frame's asynchronous `Present` (if any) before this
-/// frame touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`,
-/// or `p.panel.draw`.
+/// Harvests any already-completed asynchronous `Present` results without blocking.
+fn drain_previous(p: &mut Presenter) {
+    for done in present_stage::drain_completed() {
+        let _meter = crate::timeline::span("the frame meter");
+        let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
+    }
+}
+
+/// Completes all in-flight asynchronous `Present`s (if any) before this frame
+/// touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`, or
+/// `p.panel.draw`.
 fn finish_previous(p: &mut Presenter) {
-    if let Some(done) = present_stage::take_previous() {
+    for done in present_stage::take_all_previous() {
         let _meter = crate::timeline::span("the frame meter");
         let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
     }
@@ -994,13 +895,96 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        // The bounded frame pipeline ([`pipelining`]): the wait for the
-        // previous frame's deferred present is the title thread's present-side
-        // wait, measured for the pipeline's stats line.
-        let previous_wait = pipelining::on().then(std::time::Instant::now);
+        // Harvest any already-completed deferred presents non-blockingly so
+        // `p.meter` and `p.panel` stay current without stalling `victory-submit`.
+        drain_previous(p);
+        // Borderless, one plane: the buffers the window's size, the picture
+        // in the middle of them at its own size. Minimized (no client area),
+        // as the buffers are.
+        let boxed = if planes.is_none() && crate::borderless() {
+            let client = match client_size(p.hwnd) {
+                (0, _) | (_, 0) => (p.width, p.height),
+                client => client,
+            };
+            pillarbox((width, height), client)
+        } else {
+            None
+        };
+        // Hot path: plain single-plane present onto a matching swap chain with
+        // no overlay, exposure/tonemap composer, pillarbox, framegen, or visible
+        // panel. Defers `waitable`, `GetCurrentBackBufferIndex`, `CopyResource`
+        // (fused directly onto Frame N's open `TailClose` when available!), and
+        // `Present` onto `victory-send` with depth-2 pipelining so `victory-submit`
+        // returns immediately (< 10 us) to start Frame N+1!
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let plain_deferred_ok = send_stage::on()
+                && late_free_present()
+                && present_stage::on()
+                && planes.is_none()
+                && adjust.is_none()
+                && boxed.is_none()
+                && p.framegen.is_none()
+                && p.dlss_fg.is_none()
+                && (p.width, p.height, p.format) == (width, height, format)
+                && matches!(
+                    p.meter.last_present,
+                    windows::Win32::Foundation::S_OK | windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                )
+                && present_stage::last_present_healthy()
+                && p.hdr.cached_plan(p.hwnd, format, picture).is_some_and(|plan| !plan.tonemap);
+            if plain_deferred_ok
+                && let Some(deferred_overlay) = p.panel.try_deferred_overlay(self, (width, height), format)
+                && let Some((done, ticket)) = present_stage::reserve_pipelined(
+                    present_stage::Pending {
+                        swap_chain: p.swap_chain.clone(),
+                        allow_tearing: p.allow_tearing,
+                        generated: false,
+                        dlss_generated: false,
+                    },
+                    2,
+                )
+            {
+                for item in done {
+                    let _meter = crate::timeline::span("the frame meter");
+                    let _ = finish_present(p, item.status, item.finished_at, item.generated, item.dlss_generated);
+                }
+                if matches!(
+                    p.meter.last_present,
+                    windows::Win32::Foundation::S_OK | windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                ) && present_stage::last_present_healthy()
+                {
+                    let _ = self.execute_deferred_present(
+                        send_stage::DeferredCopy {
+                            texture: texture.clone(),
+                            state: D3D12_RESOURCE_STATES(state_u32 as i32),
+                            swap_chain: p.swap_chain.clone(),
+                            waitable: p.waitable.map(|h| h.0 as usize),
+                            overlay: deferred_overlay,
+                        },
+                        ticket,
+                    );
+                    let _ = frame;
+                    return Some(false);
+                }
+                // Status changed to occluded/error while waiting on slot 2:
+                // cancel reservation via Drop and fall through to the slow path.
+                drop(ticket);
+            }
+        }
         finish_previous(p);
-        if let Some(began) = previous_wait {
-            pipelining::note_present_wait(began.elapsed());
+        // Move DXGI's frame-latency wait onto `victory-submit` when the swap
+        // chain is actively presenting (`S_OK`) so `Present()` on `victory-send`
+        // returns non-blocking. Guarded on `last_present == S_OK` with a bounded
+        // timeout because DXGI stops signalling the waitable handle while
+        // `DXGI_STATUS_OCCLUDED` (minimized / asleep display).
+        if let Some(waitable) = p.waitable
+            && p.meter.last_present == windows::Win32::Foundation::S_OK
+        {
+            let wait_began = std::time::Instant::now();
+            // SAFETY: live handle from `GetFrameLatencyWaitableObject`.
+            unsafe { WaitForSingleObject(waitable, 100) };
+            send_stage::record_waitable_ns(wait_began.elapsed().as_nanos() as u64);
         }
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -1017,18 +1001,6 @@ impl Host {
                 }
             }
         }
-        // Borderless, one plane: the buffers the window's size, the picture
-        // in the middle of them at its own size. Minimized (no client area),
-        // as the buffers are.
-        let boxed = if planes.is_none() && crate::borderless() {
-            let client = match client_size(p.hwnd) {
-                (0, _) | (_, 0) => (p.width, p.height),
-                client => client,
-            };
-            pillarbox((width, height), client)
-        } else {
-            None
-        };
         if boxed.is_some() && p.clear_view.is_none() {
             // SAFETY: a plain descriptor heap of one render-target view.
             p.clear_view = unsafe {
@@ -1046,9 +1018,7 @@ impl Host {
         if (p.width, p.height, p.format) != (buffer_width, buffer_height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            // The bounded frame pipeline's slots name fences of an ordering
-            // that is over: forget them (the machine stays armed).
-            pipelining::resize();
+            send_stage::release_present_kept();
             if let Some(fg) = p.framegen.as_mut() {
                 fg.resizing();
             }
@@ -1056,20 +1026,17 @@ impl Host {
                 fg.resizing();
             }
             // SAFETY: no back buffer is held; every submission was waited for.
-            // (The flags match the ones the swap chain was made with, as
-            // `ResizeBuffers` asks, the frame-latency waitable one included.)
             let mut flags = if p.allow_tearing {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
             } else {
-                0
+                DXGI_SWAP_CHAIN_FLAG(0)
             };
             if p.waitable.is_some() {
-                flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+                flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             }
-            let flags = DXGI_SWAP_CHAIN_FLAG(flags);
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
-                    BUFFERS,
+                    p.buffer_count,
                     buffer_width,
                     buffer_height,
                     format,
@@ -1131,17 +1098,6 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
-        // Waitable swap chain (`VICTORY_WAITABLE_SWAPCHAIN`): a frame's back
-        // buffer may be given out only once the swap chain has room for it, so
-        // the wait comes before `GetCurrentBackBufferIndex` — this is what
-        // replaced the block inside `Present`, and when VRR is attested it is
-        // the present, not the frame clock's sleep, that paces the run
-        // (`crate::pacing`). The wait is bounded: a display that does not keep
-        // up times it out, says so once, and the frame presents anyway.
-        // (The recursion above is this same frame's retry: already waited for.)
-        if allow_adjust && let Some(waitable) = p.waitable.as_ref() {
-            crate::pacing::note_present_wait(waitable.wait());
-        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -1155,10 +1111,7 @@ impl Host {
             let (save, read_now) = crate::capture::present_plan(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            // An F12 screenshot waits for this frame: present it synchronously,
-            // so the copy has run before it is mapped and saved.
-            let screenshot_pending = crate::screenshot::pending();
-            let slot = if late_free_present() && !read_now && !screenshot_pending {
+            let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -1477,9 +1430,6 @@ impl Host {
                 }
                 false
             };
-            // An F12 screenshot of what is presented (the panel's HUD too):
-            // the back buffer is the frame's last copy target from here on.
-            let screenshot = crate::screenshot::take(&self.device, list, &back, frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -1550,14 +1500,9 @@ impl Host {
             let _ = flown;
             #[cfg(feature = "diagnostics")]
             crate::capture::complete(frame, capture);
-            crate::screenshot::complete(frame, screenshot);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             if async_present {
-                // The present, its copy and the fence behind them are in the
-                // send stage's order: the frame is committed to be shown.
-                pipelining::note_present();
-                pipelining::presented(frame);
                 return Some(false);
             }
             // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
@@ -1567,19 +1512,12 @@ impl Host {
                 crate::antilag::before_fg_present(&p.swap_chain);
             }
             let mut showing = crate::timeline::span("the host's Present");
-            // The `Present` call itself is the title thread's other wait on
-            // the present side (`VICTORY_FRAME_PIPELINE`).
-            let present_call = pipelining::on().then(std::time::Instant::now);
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
-            if let Some(began) = present_call {
-                pipelining::note_present_wait(began.elapsed());
-            }
+            present_stage::note_present_status(status);
             showing.next("the frame meter");
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
             if !presented { return None; }
-            pipelining::note_present();
-            pipelining::presented(frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -1614,9 +1552,7 @@ impl Host {
                 "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
             );
         }
-        // The bounded frame pipeline ([`pipelining`]) stops deciding for the
-        // rest of the process (the presenter and its fences are going).
-        pipelining::teardown("process exit");
+        send_stage::release_present_kept();
         // FSR frame generation retires while the swap chain and its textures
         // are still alive, as at a resize.
         if let Some(fg) = p.framegen.as_mut() {
@@ -1677,33 +1613,57 @@ impl Host {
             // on an NVIDIA GPU, else AMD FFX when loaded, else plain DXGI.
             // (What the swap chain takes of the card is counted in the
             // ledger's line: `crate::ledger::measured`.)
-            let waitable_asked = waitable_swapchain();
+            let plain_buffers = plain_swapchain_buffers();
             let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
                 if let Some((dlss_fg, swap_chain)) = crate::dlss::DlssSwap::create(&factory, hwnd, &desc, &self.queue) {
-                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None));
+                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None, BUFFERS));
                 }
                 Ok::<_, windows::core::Error>(match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
-                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None),
+                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None, BUFFERS),
                     None => {
-                        // The waitable swap chain (`VICTORY_WAITABLE_SWAPCHAIN`):
-                        // only the plain DXGI one takes the flag (FFX's and
-                        // Streamline's proxy swap chains pace their own presents).
-                        let (sc, waitable) = plain_swap_chain(&factory, hwnd, &desc, &self.queue, waitable_asked)?;
+                        let want_waitable = std::env::var_os("VICTORY_WAITABLE_SWAPCHAIN")
+                            .as_deref()
+                            .is_none_or(|v| v != "0");
+                        let mut plain_desc = desc;
+                        plain_desc.BufferCount = plain_buffers;
+                        let waitable_desc = if want_waitable {
+                            let mut d = plain_desc;
+                            d.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                            d
+                        } else {
+                            plain_desc
+                        };
+                        let (sc, waitable) = match factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &waitable_desc, None, None)
+                            .and_then(|s| s.cast::<IDXGISwapChain3>())
+                        {
+                            Ok(sc) if want_waitable => {
+                                let latency = std::env::var("VICTORY_SWAPCHAIN_LATENCY")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u32>().ok())
+                                    .unwrap_or(3)
+                                    .clamp(1, 4);
+                                let _ = sc.SetMaximumFrameLatency(latency);
+                                let h = sc.GetFrameLatencyWaitableObject();
+                                (sc, (!h.is_invalid()).then_some(h))
+                            }
+                            Ok(sc) => (sc, None),
+                            Err(_) if want_waitable => {
+                                let sc = factory
+                                    .CreateSwapChainForHwnd(&self.queue, hwnd, &plain_desc, None, None)?
+                                    .cast::<IDXGISwapChain3>()?;
+                                (sc, None)
+                            }
+                            Err(e) => return Err(e),
+                        };
                         // When DLSS SR is active without DLSS-G, upgrade the swap chain so
                         // Streamline's `presentCommon()` runs every frame.
                         let sc = crate::dlss::upgrade_swap_chain(sc);
-                        (None, None, sc, waitable)
+                        (None, None, sc, waitable, plain_buffers)
                     }
                 })
             });
-            let (framegen, dlss_fg, swap_chain, waitable) = made?;
-            // What the VRR pacing decision has to work with (`crate::pacing`);
-            // logged once with the decision it gives for this run.
-            crate::pacing::set_swap_chain(
-                allow_tearing,
-                waitable.is_some(),
-                framegen.is_some() || dlss_fg.is_some(),
-            );
+            let (framegen, dlss_fg, swap_chain, waitable, buffer_count) = made?;
             // (HDR10, `VICTORY_HDR10`: the swap chain's color space is set
             // at each present by `Presenter::hdr`; SDR is left exactly as
             // Windows made it.)
@@ -1714,9 +1674,9 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                buffers = BUFFERS,
+                buffers = buffer_count,
                 allow_tearing,
-                waitable_latency = waitable.as_ref().map_or(0, |w| w.latency),
+                waitable = waitable.is_some(),
                 "presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -1726,6 +1686,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffer_count,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -1791,16 +1752,8 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 #[cfg(test)]
 mod present_status_tests {
-    use super::{HWND, Meter, waitable_default};
+    use super::{HWND, Meter};
     use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, S_OK};
-
-    #[test]
-    fn the_waitable_swap_chain_is_on_unless_switched_off() {
-        assert!(waitable_default(None));
-        assert!(waitable_default(Some("1")), "an explicit on keeps it on");
-        assert!(waitable_default(Some("")), "anything but 0 keeps the old meaning");
-        assert!(!waitable_default(Some("0")), "VICTORY_WAITABLE_SWAPCHAIN=0 turns it off");
-    }
 
     #[test]
     fn the_meter_counts_successful_presents_across_a_failure() {

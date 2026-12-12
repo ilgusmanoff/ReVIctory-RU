@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,10 @@ pub(super) trait Work: Send {
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
+    /// Whether it is a lightweight fence signal that does not launch GPU work.
+    fn is_signal(&self) -> bool {
+        false
+    }
     /// Whether it is a submission.
     fn runs(&self) -> bool;
     /// Whether it stands for other work, which takes its place in the line
@@ -165,6 +169,12 @@ pub(super) trait Work: Send {
     fn stands(&self) -> usize {
         STOOD_OTHER
     }
+    /// When the lane stands idle at [`STOOD_LISTS`], lets `victory-submit`
+    /// help translate one waiting blocking list from `asks` (stopping between
+    /// chunks once `stop()` returns true) instead of sleeping on a 1 ms timer.
+    fn help_translating(_asks: &[Self::Ask], _stop: &dyn Fn() -> bool) -> bool {
+        false
+    }
 }
 
 /// Since the last frame-rate line: microseconds our thread stood with
@@ -173,8 +183,14 @@ pub(super) trait Work: Send {
 /// card's line (`crate::host`) counts all of it as the title not having
 /// submitted; this says how much of it was the translation of lists.
 static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static STOOD_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const STOOD_EMPTY: usize = 0;
 const STOOD_LISTS: usize = 1;
+
+/// Monotonic cumulative `(stood_empty_us, stood_lists_us)` for `SLOW_PRESENT`.
+pub(crate) fn stood_totals_us() -> [u64; 2] {
+    [STOOD_TOTAL[0].load(Relaxed), STOOD_TOTAL[1].load(Relaxed)]
+}
 const STOOD_FENCE: usize = 2;
 const STOOD_VALUE: usize = 3;
 const STOOD_OTHER: usize = 4;
@@ -221,12 +237,63 @@ impl<W> State<W> {
     }
 }
 
+/// Auto-reset Win32 event paired with a thread-local high-resolution waitable
+/// timer so `STOOD_VALUE` waits wake in microseconds on `push`/`wake`/`drain`
+/// instead of sleeping blindly for up to 250 us.
+struct WakeEvent(OnceLock<usize>);
+
+impl WakeEvent {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn raw(&self) -> usize {
+        *self.0.get_or_init(|| {
+            use windows_sys::Win32::System::Threading::CreateEventW;
+            // SAFETY: unnamed auto-reset event, initially non-signaled.
+            let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            h as usize
+        })
+    }
+
+    fn signal(&self) {
+        if let Some(&h) = self.0.get()
+            && h != 0
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Threading::SetEvent;
+            // SAFETY: live Win32 event owned by `self` until `Drop`.
+            unsafe { SetEvent(h as HANDLE) };
+        }
+    }
+
+    fn wait_high_res_us(&self, us: u64) {
+        sleep_high_res_or_event_us(us, self.raw());
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if let Some(&h) = self.0.get()
+            && h != 0
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            // SAFETY: exclusive ownership during `Drop`.
+            unsafe { CloseHandle(h as HANDLE) };
+        }
+    }
+}
+
 /// See the module's text.
 pub(super) struct Lane<W: Work> {
     state: Mutex<State<W>>,
     /// Lock-free mirror of `state.asked`, checked during bounded `STOOD_VALUE`
     /// spin-waits so arriving work wakes the lane immediately.
     asked_gen: AtomicU64,
+    /// True while `serve()` is parked inside a wakeable `STOOD_VALUE` wait.
+    value_waiting: AtomicBool,
+    /// Event signaled whenever `asked_gen` advances while `value_waiting` is true.
+    wake_event: WakeEvent,
     /// Something to look at.
     work: Condvar,
     /// Something was done, or a look at the line ended.
@@ -247,8 +314,17 @@ impl<W: Work> Lane<W> {
                 floors: Vec::new(),
             }),
             asked_gen: AtomicU64::new(0),
+            value_waiting: AtomicBool::new(false),
+            wake_event: WakeEvent::new(),
             work: Condvar::new(),
             moved: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn notify_value_waiter(&self) {
+        if self.value_waiting.load(SeqCst) {
+            self.wake_event.signal();
         }
     }
 
@@ -282,8 +358,9 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
-        self.asked_gen.store(state.asked, Release);
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         self.work.notify_one();
     }
 
@@ -311,8 +388,9 @@ impl<W: Work> Lane<W> {
         // again before it sleeps: only a sleeping one has to be woken.)
         let wake = state.asked == state.served;
         state.asked += 1;
-        self.asked_gen.store(state.asked, Release);
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         if wake {
             self.work.notify_one();
         }
@@ -331,8 +409,9 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        self.asked_gen.store(state.asked, Release);
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         self.work.notify_one();
     }
 
@@ -347,8 +426,9 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        self.asked_gen.store(state.asked, Release);
+        self.asked_gen.store(state.asked, SeqCst);
         let ticket = state.asked;
+        self.notify_value_waiter();
         self.work.notify_one();
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -441,6 +521,69 @@ impl<W: Work> Lane<W> {
                                 if state.items.is_empty() {
                                     continue;
                                 }
+                                // Still waiting on a CPU-written memory value: poll
+                                // up to 1 ms in <= 250 us wakeable high-res timer
+                                // slices (`WaitForMultipleObjects([wake_event, timer])`)
+                                // so `push`/`wake`/`drain` breaks out immediately
+                                // instead of overshooting up to 250 us or 1-2 ms.
+                                drop(state);
+                                let deadline = Instant::now() + Duration::from_millis(1);
+                                loop {
+                                    self.value_waiting.store(true, SeqCst);
+                                    if self.asked_gen.load(SeqCst) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        self.value_waiting.store(false, Relaxed);
+                                        break;
+                                    }
+                                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                        self.value_waiting.store(false, Relaxed);
+                                        break;
+                                    };
+                                    let slice_us = (rem.as_micros() as u64).clamp(1, 250);
+                                    self.wake_event.wait_high_res_us(slice_us);
+                                    self.value_waiting.store(false, Relaxed);
+                                    if self.asked_gen.load(Acquire) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        break;
+                                    }
+                                }
+                                state = self.lock();
+                                break;
+                            }
+                        }
+                        // When standing on untranslated lists (`STOOD_LISTS`),
+                        // let `victory-submit` help translate a waiting list
+                        // that actually blocks a queue head (avoiding pulling
+                        // an unrelated later list while the blocking head is
+                        // finishing on a `victory-thin` worker).
+                        let list_asks = {
+                            let mut seen_q: Vec<usize> = Vec::new();
+                            let mut asks: Vec<W::Ask> = Vec::new();
+                            for e in &state.items {
+                                if !seen_q.contains(&e.queue) {
+                                    seen_q.push(e.queue);
+                                    if e.what.stands() == STOOD_LISTS
+                                        && let Some(ask) = e.what.ask()
+                                    {
+                                        asks.push(ask);
+                                    }
+                                }
+                            }
+                            asks
+                        };
+                        if !list_asks.is_empty() {
+                            let seen_asked = state.asked;
+                            drop(state);
+                            let helped =
+                                W::help_translating(&list_asks, &|| self.asked_gen.load(Acquire) != seen_asked);
+                            state = self.lock();
+                            if helped || state.asked != state.served {
+                                break;
+                            }
+                            if state.items.is_empty() {
+                                continue;
                             }
                         }
                         // It stands at something the CPU may write without
@@ -454,7 +597,11 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 if let Some((why, since)) = standing {
-                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    let us = since.elapsed().as_micros() as u64;
+                    STOOD[why].fetch_add(us, Relaxed);
+                    if why < 2 {
+                        STOOD_TOTAL[why].fetch_add(us, Relaxed);
+                    }
                 }
                 (state.asked, state.next)
             };
@@ -856,7 +1003,11 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let state = self.lock();
             let floor = state.floor(entry.queue);
-            let next_is_present = state.items.front().is_some_and(|e| e.what.shows());
+            let next_is_present = state
+                .items
+                .iter()
+                .find(|e| !e.what.is_signal())
+                .is_some_and(|e| e.what.shows());
             drop(state);
             if next_is_present {
                 W::followed_by_present();
@@ -872,6 +1023,65 @@ impl<W: Work> Lane<W> {
         }
         self.moved.notify_all();
         true
+    }
+}
+
+/// Sleeps for up to `us` microseconds using a thread-local Windows
+/// high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`),
+/// waking immediately if `event` (an auto-reset Win32 event handle, or `0`)
+/// is signaled.
+fn sleep_high_res_or_event_us(us: u64, event: usize) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    };
+    struct HighResTimer(HANDLE);
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle owned exclusively by this thread-local.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        static TIMER: HighResTimer = {
+            // SAFETY: null security attributes and unnamed high-res timer.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HighResTimer(h)
+        };
+    }
+    let due_100ns = -(us.saturating_mul(10) as i64);
+    let waited = TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: live thread-local waitable timer handle with relative due time;
+        // `event` (when non-zero) is owned by `WakeEvent` for the duration of this call.
+        unsafe {
+            if SetWaitableTimer(t.0, &due_100ns, 0, None, std::ptr::null(), 0) != 0 {
+                if event != 0 {
+                    let handles = [event as HANDLE, t.0];
+                    let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                } else {
+                    let _ = WaitForSingleObject(t.0, INFINITE);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if !waited {
+        std::thread::sleep(Duration::from_micros(us));
     }
 }
 
@@ -1011,6 +1221,20 @@ impl Work for Job {
         }
     }
 
+    fn help_translating(asks: &[Ask], stop: &dyn Fn() -> bool) -> bool {
+        let mut targets = Vec::new();
+        for ask in asks {
+            if let Ask::Lists(recordings) = ask {
+                for r in recordings.iter() {
+                    if !r.done() {
+                        targets.push(r.clone());
+                    }
+                }
+            }
+        }
+        crate::list::thin::help_one_matching(&targets, stop)
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
@@ -1021,6 +1245,10 @@ impl Work for Job {
 
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
+    }
+
+    fn is_signal(&self) -> bool {
+        matches!(self, Job::Signal(..))
     }
 
     fn runs(&self) -> bool {
@@ -2430,5 +2658,26 @@ mod fence_retention {
         );
         assert!(made.load(Ordering::Relaxed), "a queued job is constructed");
         assert!(!ran.load(Ordering::Relaxed), "and the immediate path does not run");
+    }
+
+    #[test]
+    fn wake_event_interrupts_high_res_sleep_immediately() {
+        let ev = std::sync::Arc::new(WakeEvent::new());
+        // Initialize the handle on the main thread before spawning.
+        let _ = ev.raw();
+        let ev2 = ev.clone();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            ev2.signal();
+        });
+        // Sleep budget is 100 ms; `signal()` after ~2 ms must interrupt it well before 100 ms.
+        ev.wait_high_res_us(100_000);
+        let elapsed = started.elapsed();
+        t.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "WakeEvent failed to interrupt high-res wait early (elapsed {elapsed:?})"
+        );
     }
 }

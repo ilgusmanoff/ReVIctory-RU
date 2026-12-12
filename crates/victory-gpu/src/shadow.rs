@@ -835,6 +835,12 @@ fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
         } else {
             asked_mb
         }
+    } else if !nvidia_mode && vram_mb >= 14 * 1024 && asked_mb >= 1024 {
+        // On 16+ GiB non-NVIDIA ReBAR cards, `window_mapped_share()` dynamically
+        // caps live VRAM at `target_percent - 5` (80% of WDDM budget, proven
+        // eviction-free at 3072 MiB), so scale the legacy 1024 MiB preset floor
+        // up to 3072 MiB to keep loose mesh/vertex/index windows out of System RAM.
+        asked_mb.max(3072)
     } else {
         asked_mb
     };
@@ -889,9 +895,24 @@ struct MappedSpare {
 unsafe impl Send for MappedSpare {}
 
 static MAPPED_CARD_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
-const MAPPED_SPARE_MOST: u64 = 64 << 20;
+const MAPPED_SPARE_MOST: u64 = 128 << 20;
 const MAPPED_SPARE_MOST_LIMITED: u64 = 32 << 20;
+const MAPPED_SPARE_HOT_FLOOR: u64 = 32 << 20;
 const MAPPED_SPARE_MAX_ONE: u64 = 8 << 20;
+
+/// Whether allocating `size` additional ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+/// bytes stays strictly below the live `window_mapped_share()` WDDM VRAM ceiling.
+pub(crate) fn mapped_vram_ok(host: &crate::host::Host, size: u64) -> bool {
+    if !host.mapped_card_memory() || crate::residency::pressured() || crate::commit::low() {
+        return false;
+    }
+    if let Some([budget, used, ..]) = host.video_memory_cached()
+        && used + size > budget / 100 * window_mapped_share()
+    {
+        return false;
+    }
+    true
+}
 
 fn mapped_spare_most() -> u64 {
     if crate::residency::limited_host_ram() {
@@ -907,7 +928,7 @@ fn mapped_bucket(size: u64) -> u64 {
     if size > 0 && size <= MAPPED_SPARE_MAX_ONE { size.next_power_of_two() } else { size }
 }
 
-fn take_mapped_card_buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
+fn pop_mapped_card_spare(size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
     let alloc = mapped_bucket(size);
     if alloc <= MAPPED_SPARE_MAX_ONE {
         let popped = {
@@ -928,7 +949,7 @@ fn take_mapped_card_buffer(host: &crate::host::Host, size: u64, zero: bool) -> O
             return Some((buf, data));
         }
     }
-    host.mapped_card_buffer(alloc, true)
+    None
 }
 
 fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
@@ -940,8 +961,16 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     {
         return;
     }
+    let over_target = host()
+        .and_then(|h| h.video_memory_cached())
+        .is_some_and(|[budget, used, ..]| used > budget / 100 * crate::vram::target_percent());
+    let limit = if over_target {
+        MAPPED_SPARE_HOT_FLOOR.min(mapped_spare_most())
+    } else {
+        mapped_spare_most()
+    };
     let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.bytes + alloc <= mapped_spare_most() {
+    if spare.bytes + alloc <= limit {
         spare.bytes += alloc;
         spare.kept.push((buffer, data as usize, alloc));
     }
@@ -1096,27 +1125,59 @@ pub(crate) fn trim_mapped_card_pool() {
     trim_card_uav_pool();
 }
 
+/// Trims idle ReBAR (`MAPPED_CARD_SPARE`) buffers down to a hot working floor
+/// (`MAPPED_SPARE_HOT_FLOOR`) under VRAM target pressure while preserving
+/// `EXACT_SPARE` in host RAM and avoiding 1 Hz ReBAR recreate churn.
+pub(crate) fn trim_mapped_card_spare() {
+    let floor = if crate::residency::limited_host_ram() {
+        16 << 20
+    } else {
+        MAPPED_SPARE_HOT_FLOOR
+    };
+    let dropped = {
+        let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while spare.bytes > floor {
+            let Some((idx, _)) = spare.kept.iter().enumerate().max_by_key(|(_, (_, _, s))| *s) else {
+                break;
+            };
+            let entry = spare.kept.swap_remove(idx);
+            spare.bytes = spare.bytes.saturating_sub(entry.2);
+            out.push(entry);
+        }
+        out
+    };
+    drop(dropped);
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
-    if most == 0 || crate::frame::current() <= 60 {
+    if most == 0 {
         return None;
     }
     let host = host()?;
     if !host.mapped_card_memory() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_mapped_share()
-    {
-        return None;
-    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = take_mapped_card_buffer(host, size, true);
+    // Reuse an already-resident spare before checking live DXGI VRAM headroom
+    // (zero additional VRAM bytes allocated).
+    if let Some(pair) = pop_mapped_card_spare(size, true) {
+        return Some(pair);
+    }
+    if let Some([budget, used, ..]) = host.video_memory_cached()
+        && used + size > budget / 100 * window_mapped_share()
+    {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let alloc = mapped_bucket(size);
+    let made = host.mapped_card_buffer(alloc, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -1422,8 +1483,9 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes > 512 << 10 {
+        let piece = WIDE_JOB.min((bytes / 4).max(128 << 10));
+        wide(copy_jobs_of(copies, piece));
         return;
     }
     for (src, dst, len) in copies {
@@ -2395,31 +2457,6 @@ pub(crate) const fn wide_back() -> bool {
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads standing waiting for a wide batch to finish ([`Latch::wait`]): a
-/// submission or a present waits for a refresh flush, the snapshots or the
-/// compares. That wait is the limiter's "a mandatory refresh is waiting"
-/// (`crate::list::thin::speculative_admission`), the pressure under which
-/// speculative work is deferred.
-static WIDE_WAITERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Whether a thread waits for a wide batch ([`WIDE_WAITERS`]).
-pub(crate) fn refresh_waiting() -> bool {
-    WIDE_WAITERS.load(Ordering::Acquire) > 0
-}
-
-/// Counts one [`Latch::wait`] in [`WIDE_WAITERS`]; when the last such wait
-/// ends, the translating threads the limiter held look again
-/// (`crate::list::thin::wake_translators`).
-struct WideWait;
-
-impl Drop for WideWait {
-    fn drop(&mut self) {
-        if WIDE_WAITERS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            crate::list::thin::wake_translators();
-        }
-    }
-}
-
 /// Atomic completion latch for a [`wide_spawn`] batch: workers decrement `rem`
 /// lock-free and only acquire `lock` to signal `done` on the final job.
 struct Latch {
@@ -2445,8 +2482,6 @@ impl Latch {
     }
 
     fn wait(&self) {
-        WIDE_WAITERS.fetch_add(1, Ordering::AcqRel);
-        let _waited = WideWait;
         spin(|| self.rem.load(Ordering::Acquire) == 0);
         if self.rem.load(Ordering::Acquire) == 0 {
             return;
@@ -2476,6 +2511,10 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are across both queues, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many priority leaf chunks are currently queued in `jobs.leaf`,
+    /// checked lock-free inside [`wide_each_jobs`] so workers steal large
+    /// window `copy_stale` leaf chunks immediately instead of starving them.
+    leaf_there: std::sync::atomic::AtomicUsize,
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -2560,6 +2599,7 @@ fn workers() -> &'static Workers {
         }),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        leaf_there: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -2573,7 +2613,12 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(item) = jobs.leaf.pop_front().or_else(|| jobs.jobs.pop_front()) {
+                            if let Some(item) = jobs.leaf.pop_front() {
+                                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                                workers.there.fetch_sub(1, Ordering::AcqRel);
+                                break item;
+                            }
+                            if let Some(item) = jobs.jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break item;
                             }
@@ -2600,7 +2645,7 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
-    spawn_all(jobs).wait();
+    wide_spawn(jobs).wait();
 }
 
 /// Jobs handed to the kept threads ([`wide_spawn`]) and not waited for
@@ -2612,11 +2657,7 @@ pub(crate) struct Spawned {
 /// Hands `jobs` to the kept threads and returns at once. [`Spawned::wait`]
 /// (or its drop) does what is still queued on the waiting thread, then waits
 /// for the rest: what the jobs borrow must outlive that.
-///
-/// This is the way a batch no waiter treats as speculative goes: the
-/// refresh flush, the snapshots, the compares (`wide`). See [`wide_spawn`]
-/// for the plan beside a submission.
-fn spawn_all(jobs: Vec<Job>) -> Spawned {
+pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
     let count = jobs.len();
     if count == 0 {
         return Spawned { left: None };
@@ -2640,23 +2681,6 @@ fn spawn_all(jobs: Vec<Job>) -> Spawned {
     Spawned { left: Some(left) }
 }
 
-/// The plan made beside a submission (`crate::host::front::Plan::start`):
-/// hands its jobs to the wide threads like [`spawn_all`], unless the
-/// speculative-admission limiter defers it (`crate::list::thin`).
-///
-/// The plan is pure preparation for the submission that made it: it folds
-/// the lists' fronts ahead. Deferring it loses nothing: the submission folds
-/// what it needs itself (`crate::host::front::Plan::take`), and the wide
-/// threads keep to the refresh flush, which the submission waits on.
-pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
-    let count = jobs.len();
-    if count > 0 && crate::list::thin::speculative_admission() {
-        crate::list::thin::deferred(crate::list::thin::DEFER_WIDE_PLAN, count as u64);
-        return Spawned { left: None };
-    }
-    spawn_all(jobs)
-}
-
 impl Spawned {
     /// Takes jobs off the queue (these or others) until it is empty, then
     /// waits for those other threads are doing.
@@ -2669,10 +2693,18 @@ impl Spawned {
             return;
         };
         let workers = workers();
-        loop {
+        while left.rem.load(Ordering::Acquire) != 0 {
             let item = {
                 let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                q.leaf.pop_front().or_else(|| q.jobs.pop_front())
+                if left.rem.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if let Some(item) = q.leaf.pop_front() {
+                    workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                    Some(item)
+                } else {
+                    q.jobs.pop_front()
+                }
             };
             match item {
                 Some((job, latch)) => {
@@ -2712,6 +2744,7 @@ fn spawn_leaf_detached(jobs: Vec<Job>) {
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
+            workers.leaf_there.fetch_add(1, Ordering::AcqRel);
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.leaf.push_back((job, latch.clone()));
         }
@@ -2800,6 +2833,7 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
+            workers.leaf_there.fetch_add(1, Ordering::AcqRel);
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.leaf.push_back((job, latch.clone()));
         }
@@ -2815,7 +2849,11 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     while latch.rem.load(Ordering::Acquire) > 0 {
         let item = {
             let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            q.leaf.pop_front()
+            let item = q.leaf.pop_front();
+            if item.is_some() {
+                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+            }
+            item
         };
         match item {
             Some((job, l)) => {
@@ -2831,19 +2869,40 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     }
 }
 
-fn wide_each_jobs(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Vec<Job> {
+fn drain_one_leaf() {
+    let workers = workers();
+    while workers.leaf_there.load(Ordering::Acquire) > 0 {
+        let item = {
+            let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let item = q.leaf.pop_front();
+            if item.is_some() {
+                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+            }
+            item
+        };
+        let Some((job, latch)) = item else {
+            break;
+        };
+        job();
+        latch.complete();
+    }
+}
+
+fn wide_each_jobs(n: usize, include_caller: bool, work: impl Fn(usize) + Send + Sync + 'static) -> Vec<Job> {
     if n == 0 {
         return Vec::new();
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (wide_threads() + usize::from(include_caller)).min(n).max(1);
     let head = threads * 2;
     let chunked = n > threads * 4;
     (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || loop {
+                drain_one_leaf();
                 let cur = next.load(Ordering::Relaxed);
                 if cur >= n {
                     break;
@@ -2858,7 +2917,11 @@ fn wide_each_jobs(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Vec
                     break;
                 }
                 let end = (start + stride).min(n);
+                let workers = workers();
                 for i in start..end {
+                    if i > start && workers.leaf_there.load(Ordering::Relaxed) > 0 {
+                        drain_one_leaf();
+                    }
                     work(i);
                 }
             }) as Job
@@ -2875,7 +2938,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     if n == 0 {
         return;
     }
-    wide(wide_each_jobs(n, work));
+    wide(wide_each_jobs(n, true, work));
 }
 
 /// Asynchronous [`wide_each`]: hands guided worker jobs to the kept threads and
@@ -2885,7 +2948,7 @@ pub(crate) fn wide_each_spawn(n: usize, work: impl Fn(usize) + Send + Sync + 'st
     if n == 0 {
         return Spawned { left: None };
     }
-    wide_spawn(wide_each_jobs(n, work))
+    wide_spawn(wide_each_jobs(n, false, work))
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2916,6 +2979,7 @@ pub(crate) fn take_snapshots() {
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
+#[cfg(test)]
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     copy_jobs_of(copies, WIDE_JOB)
 }
@@ -3097,11 +3161,6 @@ pub(crate) fn in_place_written(spans: &[(usize, usize)]) {
 /// could be in place (per frame); and how many refreshes that copied
 /// nothing were said so quickly (`crate::watch::nothing_new_quick`).
 pub(crate) fn kinds_line(frames: f64) {
-    // The speculative-admission limiter's account ([`crate::list::thin`]):
-    // printed with the frame log, nothing when it deferred nothing.
-    if let Some(line) = crate::list::thin::admission_line(frames) {
-        tracing::info!("{line}");
-    }
     let k: Vec<f64> = KINDS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let (quick, walked) = crate::watch::quick_counts();
     let soft = crate::watch::soft_known_counts().map(|n| n as f64 / frames);
@@ -3215,13 +3274,11 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
-        // In small pieces too, handed off and waited for later. (The plan's
-        // entry, [`super::wide_spawn`], may be deferred by the speculative
-        // limiter; this is the batch way that is never deferred.)
+        // In small pieces too, handed off and waited for later.
         dst.iter_mut().for_each(|b| *b = 0);
         let jobs = copy_jobs_of(copies, PIECE);
         assert!(jobs.len() >= len / PIECE);
-        super::spawn_all(jobs).wait();
+        super::wide_spawn(jobs).wait();
         assert!(src == dst);
     }
 
@@ -3238,7 +3295,7 @@ mod wide_tests {
                 }) as Job
             })
             .collect();
-        drop(super::spawn_all(jobs));
+        drop(super::wide_spawn(jobs));
         assert_eq!(ran.load(Ordering::Relaxed), 50);
     }
 
@@ -5216,79 +5273,100 @@ pub(crate) fn let_go_idle() {
         mapped_idle_evictable(s.gpu_only, s.written.load(Ordering::Acquire))
             || !crate::texture::committed(s.start as *const u8, 1)
     };
-    {
+    let candidate_keys: Vec<(u64, u64)> = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if !map.iter().any(|(key, s)| idle(&map, key, s)) {
-            return;
-        }
-    }
-    let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
-        }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(key, s)| idle(&map, key, s))
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        if ruled {
-            eligible.truncate(WINDOWS_A_TURN);
-        }
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+            Vec::new()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
+            let mut eligible: Vec<(bool, u64, (u64, u64), usize, u64)> = map
                 .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
+                .filter(|(key, s)| idle(&map, key, s))
+                .map(|(&key, s)| {
+                    (
+                        !(s.mapped || s.card.is_some()),
+                        s.used.load(Ordering::Relaxed),
+                        key,
+                        Arc::as_ptr(s) as usize,
+                        s.len,
+                    )
+                })
                 .collect();
-            window_victims(&entries, keep)
-        };
-        if !victims.is_empty() {
-            LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
-            COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
-        }
-        let mut gone = Vec::with_capacity(victims.len());
-        for i in victims {
-            let key = eligible[i].1;
-            let keys = match map.get(&key) {
-                Some(shadow) if window_reuse() => keys_of(&map, shadow),
-                Some(_) => vec![key],
-                None => continue,
-            };
-            let mut removed = None;
-            for k in keys {
-                if let Some(s) = map.remove(&k) {
-                    s.retired.store(true, Ordering::Release);
-                    removed.get_or_insert(s);
+            if eligible.is_empty() {
+                Vec::new()
+            } else {
+                // Prioritize cold VRAM/ReBAR windows ahead of System RAM windows
+                // so `WINDOWS_A_TURN` never starves VRAM slot reclamation.
+                eligible.sort_unstable_by_key(|&(not_vram, used, _, _, _)| (not_vram, used));
+                if ruled {
+                    eligible.truncate(WINDOWS_A_TURN);
                 }
+                let victims = if keep == u64::MAX {
+                    (0..eligible.len()).collect()
+                } else {
+                    let entries: Vec<(u64, u64, usize)> = eligible
+                        .iter()
+                        .map(|&(_, used, _, id, len)| (used, len, id))
+                        .collect();
+                    window_victims(&entries, keep)
+                };
+                victims.into_iter().map(|i| eligible[i].2).collect()
             }
-            gone.extend(removed);
         }
-        gone
     };
-    if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
-    }
-    if ruled && !gone.is_empty() {
-        let now = crate::host::now_ms();
-        RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
-        RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
-    }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+    if !candidate_keys.is_empty() {
+        let gone: Vec<Arc<Shadow>> = {
+            // Re-validate only selected victim keys under `LOOSE.write()` so
+            // any window handed out by `loose()` in between stays live without
+            // holding the write lock across the full map or live `VirtualQuery`s.
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                Vec::new()
+            } else {
+                let mut picked = Vec::with_capacity(candidate_keys.len());
+                for key in candidate_keys {
+                    let still_idle = map.get(&key).is_some_and(|s| idle(&map, &key, s));
+                    if !still_idle {
+                        continue;
+                    }
+                    let keys = match map.get(&key) {
+                        Some(shadow) if window_reuse() => keys_of(&map, shadow),
+                        Some(_) => vec![key],
+                        None => continue,
+                    };
+                    let mut removed = None;
+                    for k in keys {
+                        if let Some(s) = map.remove(&k) {
+                            s.retired.store(true, Ordering::Release);
+                            removed.get_or_insert(s);
+                        }
+                    }
+                    picked.extend(removed);
+                }
+                if !picked.is_empty() {
+                    LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+                    COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
+                }
+                picked
+            }
+        };
+        if !gone.is_empty() {
+            let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+            crate::host::trail(|| {
+                format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+            });
+        }
+        if ruled && !gone.is_empty() {
+            let now = crate::host::now_ms();
+            RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+            RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
+        }
+        for shadow in gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            // Nothing runs now and nothing names it: freed at once unless a
+            // submission is running after all.
+            crate::host::retire(shadow);
+        }
     }
 }
 
@@ -5559,14 +5637,21 @@ impl Shadow {
         self.retired.load(Ordering::Acquire)
     }
 
+    /// Whether R2 early-copy workers can ever mutate this copy (false for
+    /// immutable `in_place` / `gpu_only` copies, which `try_early_lock` always
+    /// rejects, so `acquire_flight_guards` can skip them completely).
+    #[inline]
+    pub(crate) fn needs_flight_guard(&self) -> bool {
+        self.place.is_none() && !self.gpu_only
+    }
+
     /// Non-blocking attempt by an R2 early-prep worker to acquire exclusive
     /// early-copy ownership (`early_state: 0 -> -1`). Returns `None` if any
     /// flight or lane submission holds this copy, if shader writes are pending,
     /// if another early-prep worker is copying it, or if the copy needs no
     /// CPU refresh (`in_place` / `gpu_only`).
     pub(crate) fn try_early_lock(self: &Arc<Self>) -> Option<EarlyLock> {
-        if self.place.is_some()
-            || self.gpu_only
+        if !self.needs_flight_guard()
             || self.is_recomp_gpu_only_synced()
             || self.writes_pending()
         {
@@ -6499,12 +6584,38 @@ impl Shadow {
         }
         let began = std::time::Instant::now();
         let copied = self.update_in(from, to);
+        let elapsed = began.elapsed();
         if !self.window && !self.init_synced.load(Ordering::Relaxed) && from <= start && to >= end {
             self.init_synced.store(true, Ordering::Release);
         }
         crate::recomp_mem::mark_gpu_only_synced(from as u64, to as u64);
         if copied > 0 {
-            self.count_copy(copied, began.elapsed());
+            self.count_copy(copied, elapsed);
+        }
+        if crate::host::panel::log_hitches_on() && elapsed.as_micros() >= 2_000 {
+            let kind = if self.card.is_some() {
+                "card"
+            } else if self.window {
+                "window"
+            } else if self.mapped {
+                "mapped"
+            } else {
+                "host"
+            };
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frame = crate::frame::current(),
+                start = format_args!("{:#x}", self.start),
+                len = self.len,
+                from = format_args!("{:#x}", from),
+                span = to - from,
+                kind,
+                watched = self.watched.load(Ordering::Relaxed),
+                soft = crate::soft::any(from, to),
+                copied_kb = copied >> 10,
+                copy_ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1e3),
+                "SHADOW_SLOW"
+            );
         }
         copied
     }

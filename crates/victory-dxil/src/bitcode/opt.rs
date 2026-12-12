@@ -863,7 +863,8 @@ impl Module {
                     (24, [x]) => self.bounded_in(*x, depth, joins).is_some() && self.exact_nonneg(*x, depth, joins),
                     (26..=29, [x]) => self.exact_nonneg(*x, depth, joins),
                     (35, [a, b]) => {
-                        self.exact_nonneg(*a, depth, joins) || self.exact_nonneg(*b, depth, joins)
+                        (self.exact_nonneg(*a, depth, joins) && self.bounded_in(*b, depth, joins).is_some())
+                            || (self.exact_nonneg(*b, depth, joins) && self.bounded_in(*a, depth, joins).is_some())
                     }
                     (36, [a, b]) => {
                         if self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins) {

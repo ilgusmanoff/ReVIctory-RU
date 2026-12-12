@@ -2339,6 +2339,46 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// Batch version of [`remapped`] taking `REMAPPED` once for all overlapping runs.
+pub(crate) fn remapped_batch(spans: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: usize = 1 << 17;
+    let s0 = SPANNED[0].load(Relaxed);
+    let s1 = SPANNED[1].load(Relaxed);
+    let mut matching: Vec<(u64, u64)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= s0 || start >= s1 {
+            continue;
+        }
+        matching.push((start, end));
+    }
+    if matching.is_empty() {
+        return;
+    }
+    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    STALE[1].fetch_add(matching.len() as u64, Relaxed);
+    for (start, end) in matching {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            join(&mut ranges);
+            if ranges.len() >= MOST {
+                STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+                ranges.clear();
+            }
+        }
+        ranges.push((start, end));
+    }
+}
+
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).
@@ -3022,16 +3062,11 @@ impl TextureShards {
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
-/// placed in memory, or a non-null texture object (excluding buffer and TLAS
-/// SRVs).
+/// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, desc) => {
-            *r != 0
-                && !matches!(desc, Some(d) if matches!(d[1], 1 | 11))
-                && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
-        }
+        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
         _ => false,
     }
 }
@@ -7872,6 +7907,20 @@ impl HostHeap {
         (words, already, meta)
     }
 
+    /// Fast read-only check that host slot `index` still mirrors descriptor
+    /// record `key = (generation << 32) | i` (`Acquire` ordering), without
+    /// touching `table_read`, `tabled`, or `marks`.
+    #[inline]
+    pub(crate) fn slot_quick_matches(&self, index: u32, key: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        quick_mirror()
+            && index < self.count
+            && self
+                .slot_meta
+                .get(index as usize)
+                .is_some_and(|m| m.quick.load(Acquire) == key)
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_table_slot_and_check(
@@ -8501,11 +8550,9 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
 /// returns nothing), and the console is laxer: the title's heap holds
 /// views past their memory's end, of no elements, of typeless formats
 /// without the raw flag, with strides the host has no structured buffers
-/// for, of typed formats the card has no buffer views of. Since every buffer
-/// view of the heap is made for shaders that pick them by index, one such
-/// view ended the run (2026-11-24, run 10). `uav`: an unordered access view,
-/// whose typed format the card must also take for typed unordered access.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64, uav: bool) -> bool {
+/// for. Since every buffer view of the heap is made for shaders that pick
+/// them by index, one such view ended the run (2026-11-24, run 10).
+fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -8533,53 +8580,6 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
-        && (raw || stride > 0 || typed_buffer_format_ok(format, uav))
-}
-
-/// Whether the card takes typed buffer views of `format`: an element size
-/// alone does not say so (sRGB and depth formats have one, and no buffer
-/// views). A shader resource view needs `D3D12_FORMAT_SUPPORT1_BUFFER`; an
-/// unordered access view also `..._TYPED_UNORDERED_ACCESS_VIEW` (a format a
-/// card reads from buffers it need not write, `R32G32B32_FLOAT` on many).
-/// Under Wine only the buffer bit: VKD3D-Proton derives the typed unordered
-/// access bit from storage images, while buffer views use storage texel
-/// buffers. After larpcity/larp 0c5a9eb (#4179), from victory-7900xtx
-/// 08706c7 (mattiolocoding).
-fn typed_buffer_format_ok(format: DXGI_FORMAT, uav: bool) -> bool {
-    let required = if uav && !crate::device::on_wine() {
-        D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
-    } else {
-        D3D12_FORMAT_SUPPORT1_BUFFER.0
-    };
-    buffer_format_support(format).0 & required == required
-}
-
-/// The card's support for `format` (`CheckFeatureSupport`), asked once per
-/// format for the process's device and kept; none without a device.
-fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
-    // Every DXGI format is below 256 (the ones `resource::element` sizes are).
-    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] = [const { std::sync::OnceLock::new() }; 256];
-    let Some(slot) = usize::try_from(format.0).ok().and_then(|i| FORMATS.get(i)) else {
-        return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    if let Some(&known) = slot.get() {
-        return known;
-    }
-    let Some(host) = host() else {
-        return D3D12_FORMAT_SUPPORT1_NONE;
-    };
-    *slot.get_or_init(|| {
-        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-        // SAFETY: a plain query into our own structure.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
-        };
-        if asked.is_ok() { support.Support1 } else { D3D12_FORMAT_SUPPORT1_NONE }
-    })
 }
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
@@ -9127,7 +9127,7 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,
@@ -9269,7 +9269,7 @@ fn buffer_uav_on(
     }
     // SAFETY: a live buffer.
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,
@@ -10482,12 +10482,12 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     let desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: null_uav_format(view_pc_format(view)),
+            Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             ..Default::default()
         }
     } else {
-        null_uav_desc(dimension, null_uav_format(view_pc_format(view)))
+        null_uav_desc(dimension)
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -10514,9 +10514,9 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             // SAFETY: a slot of our heap; a zero location makes a null view.
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
-        super::NullDesc::BufferUav(format) => {
+        super::NullDesc::BufferUav => {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: null_uav_format(format),
+                Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                 ..Default::default()
             };
@@ -10530,8 +10530,8 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 )
             };
         }
-        super::NullDesc::TextureUav(dimension, format) => {
-            let desc = null_uav_desc(dimension, null_uav_format(format));
+        super::NullDesc::TextureUav(dimension) => {
+            let desc = null_uav_desc(dimension);
             // SAFETY: a slot of our heap; a null resource is allowed with a desc.
             unsafe {
                 host.device.CreateUnorderedAccessView(
@@ -10545,114 +10545,13 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     }
 }
 
-/// The PC format a view of a title slot names: its own, else the resource's;
-/// `None` where it names none (a raw or structured buffer, a view of no
-/// resource).
-fn view_pc_format(view: &View) -> Option<u32> {
-    match view {
-        View::Unordered(r, _, desc) | View::Shader(r, desc) => match desc {
-            Some(d) if d[0] != 0 => Some(crate::resource::pc_format(d[0])),
-            _ => crate::resource::default_view_kind(*r as crate::object::This)
-                .map(|(f, _)| crate::resource::pc_format(f)),
-        },
-        View::Placed(_, resource, desc) if resource[0] != 1 => {
-            let raw = if desc[0] != 0 { desc[0] } else { resource[8] };
-            Some(crate::resource::pc_format(raw))
-        }
-        _ => None,
-    }
-}
-
-/// The channel class a null typed UAV of a view of `format` must have. D3D12
-/// wants the view under a typed handle to be of the handle's channel class,
-/// a null one too, and GPU-based validation reports the pair (`larp#704`,
-/// `larp#819`) and the device is removed for it: `R32_FLOAT` where the title's
-/// format is float or normalized (typeless and depth formats too, which the
-/// host shows shaders as floats), `R32_UINT` for integer views and formats no
-/// unordered view has.
-fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
-    match format {
-        Some(f) if float_channel_format(f) => DXGI_FORMAT_R32_FLOAT,
-        _ => DXGI_FORMAT_R32_UINT,
-    }
-}
-
-/// DXGI formats whose channels are floats or normalized numbers, plus the
-/// console's own 10-bit colour formats (116, 117), its signed 10-bit colour
-/// (189) and its two 4-bit channels (190). Stencil-only formats
-/// (`X24_TYPELESS_G8_UINT`, `X32_TYPELESS_G8X24_UINT`) and the integer
-/// formats are deliberately absent: they keep the uint class.
-fn float_channel_format(format: u32) -> bool {
-    const FLOAT: &[DXGI_FORMAT] = &[
-        DXGI_FORMAT_R32G32B32A32_TYPELESS,
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-        DXGI_FORMAT_R32G32B32_TYPELESS,
-        DXGI_FORMAT_R32G32B32_FLOAT,
-        DXGI_FORMAT_R16G16B16A16_TYPELESS,
-        DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R16G16B16A16_UNORM,
-        DXGI_FORMAT_R16G16B16A16_SNORM,
-        DXGI_FORMAT_R32G32_TYPELESS,
-        DXGI_FORMAT_R32G32_FLOAT,
-        DXGI_FORMAT_R32G8X24_TYPELESS,
-        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS,
-        DXGI_FORMAT_R10G10B10A2_UNORM,
-        DXGI_FORMAT_R11G11B10_FLOAT,
-        DXGI_FORMAT_R8G8B8A8_TYPELESS,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        DXGI_FORMAT_R8G8B8A8_SNORM,
-        DXGI_FORMAT_R16G16_TYPELESS,
-        DXGI_FORMAT_R16G16_FLOAT,
-        DXGI_FORMAT_R16G16_UNORM,
-        DXGI_FORMAT_R16G16_SNORM,
-        DXGI_FORMAT_R32_TYPELESS,
-        DXGI_FORMAT_D32_FLOAT,
-        DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_R24G8_TYPELESS,
-        DXGI_FORMAT_D24_UNORM_S8_UINT,
-        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        DXGI_FORMAT_R8G8_TYPELESS,
-        DXGI_FORMAT_R8G8_UNORM,
-        DXGI_FORMAT_R8G8_SNORM,
-        DXGI_FORMAT_R16_TYPELESS,
-        DXGI_FORMAT_R16_FLOAT,
-        DXGI_FORMAT_D16_UNORM,
-        DXGI_FORMAT_R16_UNORM,
-        DXGI_FORMAT_R16_SNORM,
-        DXGI_FORMAT_R8_TYPELESS,
-        DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R8_SNORM,
-        DXGI_FORMAT_A8_UNORM,
-        DXGI_FORMAT_R1_UNORM,
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-        DXGI_FORMAT_R8G8_B8G8_UNORM,
-        DXGI_FORMAT_G8R8_G8B8_UNORM,
-        DXGI_FORMAT_B5G6R5_UNORM,
-        DXGI_FORMAT_B5G5R5A1_UNORM,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_B8G8R8X8_UNORM,
-        DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM,
-        DXGI_FORMAT_B8G8R8A8_TYPELESS,
-        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        DXGI_FORMAT_B8G8R8X8_TYPELESS,
-        DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-        DXGI_FORMAT_B4G4R4A4_UNORM,
-        DXGI_FORMAT_A4B4G4R4_UNORM,
-    ];
-    FLOAT.contains(&DXGI_FORMAT(format as i32)) || matches!(format, 116 | 117 | 189 | 190)
-}
-
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24). `format` is the
-/// channel class its typed loads and stores must match ([`null_uav_format`]).
-fn null_uav_desc(dimension: Option<u32>, format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
+fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: format,
+        Format: DXGI_FORMAT_R32_UINT,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };

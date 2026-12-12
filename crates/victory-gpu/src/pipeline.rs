@@ -7,9 +7,7 @@
 //! The title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
 //! containers are shared by content hash and translated once, on first
-//! use (decision 0003). With `VICTORY_KEEP_WORLD_LOAD=1` the pipelines the
-//! title creates while it loads its world are made at once and kept, so the
-//! draw that recreates one does not make it again (`make::world_load`).
+//! use (decision 0003).
 //!
 //! shortcut: only vertex (or mesh) plus pixel pipelines from streams, with
 //! a geometry stage or not, and compute pipelines get host pipelines;
@@ -578,7 +576,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::debug!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
 }
 
@@ -792,7 +790,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = make::world_load(Arc::new(make::Pending::new(shaders.clone(), graphics)));
+    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.title_key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]

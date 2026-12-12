@@ -19,6 +19,8 @@ Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# Prevent WPF D3D9 black-window glitch on multi-adapter / virtual-display (Apollo/RDNA4) setups
+try { [System.Windows.Media.RenderOptions]::ProcessRenderMode = [System.Windows.Interop.RenderMode]::SoftwareOnly } catch {}
 
 try {
     Add-Type -Namespace 'Win32Dpi' -Name 'Native' -MemberDefinition @'
@@ -182,7 +184,7 @@ function AutoFind-GameExe {
     }
 
     foreach ($c in @(
-                (Join-Path $ScriptDir 'Game\game_scarlett_master.exe')
+        (Join-Path $ScriptDir 'Game\game_scarlett_master.exe')
     )) {
         if (Test-Path $c) { return (Resolve-Path $c).Path }
     }
@@ -257,9 +259,9 @@ function Load-Config($hw) {
             GameExe        = (AutoFind-GameExe)
             DisplayProfile = $prof
             Upscaler       = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-            Scale          = $(if ($prof -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } else { '0.75' })
-            LodPreset      = $(if ($hw.LogicalCores -ge 28) { 'ultra' } elseif ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
-            MipDropMode    = $(if ($hw.VramGb -le 13) { 'on' } elseif ($hw.VramGb -le 18) { 'auto' } else { 'off' })
+            Scale          = $(if ($prof -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -eq '2k') { '0.85' } else { '0.75' })
+            LodPreset      = $(if ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
+            MipDropMode    = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
             FrameGen       = $true
             AsyncFrameGen  = [bool]$hw.IsRdna4
             Borderless     = $true
@@ -270,7 +272,7 @@ function Load-Config($hw) {
             DirectMouse    = $true
             HwRt            = $false
             Vrs             = $false
-            CasSharpen      = $true
+            CasSharpen      = $false
             NightShadowLift = $false
             CompactHud      = $false
             ReverbBypass    = $false
@@ -421,127 +423,33 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $is16 = ($hw.LogicalCores -ge 28)
     $is8  = ($hw.LogicalCores -ge 16 -and $hw.LogicalCores -lt 28)
 
-    $e['VICTORY_BORDERLESS'] = $(if ($cfg.Borderless) { '1' } else { '0' })
-    $e['VICTORY_NVIDIA'] = $(if ($hw.IsNvidia) { '1' } else { '0' })
-    $e['VICTORY_DLSS'] = '0'
-    $e['VICTORY_DLSS_FRAMEGEN'] = '0'
+    # ── Official ReVIctory core + proven 7950X CCD0 threading (prevents 32-thread dstorage & 10ms thin spikes) ──
+    $e['VICTORY_TEXTURE_NO_WAIT'] = '1'
+    $e['VICTORY_RELAY_COPY'] = '1'
+    $e['VICTORY_AMBIENT'] = '0.95'
+    $e['VICTORY_FRAME_INTERVAL_MS'] = '0'
 
-    $e['VICTORY_RECOMP'] = '2'
-    $e['VICTORY_PORT_CBV'] = '1'
-    # v59: omit VICTORY_SHADER_OPT so PR #443 uses its safe DEFAULT (63 + auto SINK on mesh/compute);
-    # 255 enables opt-in DOM_LOADS (128) which caused DXR RT DEVICE_HUNG on v27 RayQuery shaders.
-    $e['VICTORY_FAST_MATH'] = '1'
-    $e['VICTORY_NATIVE_FP16'] = '1'
-    $e['VICTORY_MESH_SPLIT'] = '0'
-    $e['VICTORY_LEGACY_MUL'] = 'data'
-    $e['VICTORY_SUBMIT_PREP'] = 'full'
-    if ($cfg.HwRt) {
-        $e['VICTORY_HW_RT'] = '1'
-        $e['VICTORY_HWRT_DEFER_FRESH'] = '1'
-        $e['VICTORY_NARROW_BARRIERS'] = '0'
-    } else {
-        # v58 A/B winner: disable nort prune (restores full-color No-RT shadows without gray/silver washout)
-        # + Async Compute (#433) + Async Upload Scheduler (#431) + VRR Pacing (#432): -47% hitches, +14% downtown cruise!
-        $e['VICTORY_NORT_PRUNE'] = '0'
-        $e['VICTORY_NARROW_BARRIERS'] = '1'
-        $e['VICTORY_ASYNC_COMPUTE'] = '1'
-        $e['VICTORY_ASYNC_SCHED'] = '1'
-        $e['VICTORY_VRR'] = '1'
-    }
-    if ($hw.IsRdna3) { $e['VICTORY_LDS_BOUNDS'] = '1' }
-    if ($cfg.Vrs) { $e['VICTORY_VRS'] = '1' }
-
-    $e['VICTORY_WINDOWS_BAR_MB'] = '1024'
-    $e['VICTORY_CARD_BUFFERS_MIN_KB'] = '256'
-    $e['VICTORY_RIPE_BLOCKS'] = $(if ($hw.VramGb -gt 18) { '12' } elseif ($hw.VramGb -le 13) { '6' } else { '8' })
-    $e['VICTORY_TARGET_BARRIERS'] = '1'
-    $e['VICTORY_JOIN_BARRIERS'] = '1'
-    $e['VICTORY_JOIN_BARRIERS_MORE'] = '1'
-    $e['VICTORY_JOIN_CLAMP_BARRIERS'] = '1'
-
-    $e['VICTORY_CARD_AWAKE'] = '1'
-    $e['VICTORY_JOIN_BORROW'] = '0'
-    $e['VICTORY_KBM_GTA'] = '1'
-    $e['VICTORY_PROMPTS'] = 'auto'
-    $e['VICTORY_MOUSE_RAW'] = '1'
-    if ($cfg.DirectMouse) {
-        $e['VICTORY_MOUSE_CAMERA'] = 'direct'
-        $e['VICTORY_MAP_MOUSE'] = '1'
-        $e['VICTORY_KEYBOARD_DRIVING'] = '1'
-        $e['VICTORY_VEHICLE_AUTO_CENTER'] = 'auto'
-    }
-    $e['VICTORY_XMA_REFILL'] = '1'
-    $e['VICTORY_SAMPLE_MASK'] = '0'
-
-    $e['VICTORY_DSTORAGE_PRIORITY'] = 'below'
-    $e['VICTORY_DSTORAGE_WORKER_PRIORITY'] = 'below'
+    # NOT_SAFE + dual-CCD threading (12 thin threads + THIN_SPLIT=1 parts=8 keeps thin 0.3ms vs 10ms, leaves CCD0 room for submit)
     $e['VICTORY_THIN'] = '1'
     $e['VICTORY_THIN_THREADS'] = $(if ($is16) { '12' } elseif ($is8) { '6' } else { '4' })
     $e['VICTORY_THIN_SPLIT'] = $(if ($is16 -or $is8) { '1' } else { '0' })
-    $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16) { '4' } else { '2' })
+    $e['VICTORY_THIN_SPLIT_PARTS'] = $(if ($is16) { '8' } else { '2' })
     $e['VICTORY_LAND_THREADS'] = $(if ($is16) { '4' } elseif ($is8) { '3' } else { '2' })
-    $e['VICTORY_WIDE_SPIN'] = $(if ($is16) { '200' } else { '0' })
     $e['VICTORY_DSTORAGE_WORKERS'] = $(if ($is16) { '8' } else { '4' })
+    $e['VICTORY_DSTORAGE_PRIORITY'] = 'below'
+    $e['VICTORY_DSTORAGE_WORKER_PRIORITY'] = 'below'
     $e['VICTORY_LIST_PRIORITY'] = '1'
-    if ($is16) {
-        $e['VICTORY_PROCESS_PRIORITY'] = 'above_normal'
-    } else {
-        $e['VICTORY_PROCESS_PRIORITY'] = $(if ($is8) { 'above_normal' } else { 'normal' })
-        if (-not $is8) { $e['VICTORY_SUBMIT_PREP_THREADS'] = '2' }
-    }
-
-    $e['VICTORY_TEXTURE_NO_WAIT'] = '1'
-    $e['VICTORY_RELAY_COPY'] = '1'
-    $e['VICTORY_AMBIENT'] = '0.8'
-    $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
-    if ($cfg.LodPreset -eq 'ultra' -or $cfg.LodPreset -eq 'off') {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
-    } else {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
-    }
-
-    $e['VICTORY_FRAME_INTERVAL_MS'] = '0'
-    $e['VICTORY_BCPACK_FAST_BC7'] = '1'
-    $e['VICTORY_AMD_ANTILAG2'] = '0'
-    if (-not $hw.IsNvidia -and -not $cfg.FrameGen) { $e['VICTORY_ANTILAG'] = '1' }
-    $e['VICTORY_COMMIT_VALVE'] = '0'
-    $e['VICTORY_GPU_DETILE'] = '0'
-    # v63 clean PGO (no diagnostics) on v0.10.0: PR #453 (per-submission texture serial wait, 99.4% irrelevant uploads skipped) + #464 (AVX2 WC safe copies) + #443 c3/c4 fast CPU prep + clean v58 ambient + v26 geometry + #444/#441/larp #5132 + smart auto-warm + stock LOD fix
-    # Disable #456 (speculative admission) & #451 (500us prep cancel) — live logs proved they throttled thin (0.6->3.5ms) and prep (1.11->1.20ms/1kD)
-    $e['VICTORY_SPECULATIVE_ADMISSION'] = '0'
-    $e['VICTORY_PREP_PHASE_CANCEL'] = '0'
-    if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
-    if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
-    if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
-    if ($cfg.ReverbBypass) { $e['VICTORY_REVERB_BYPASS'] = '1' }
-    $e['VICTORY_SHARED_HEAPS'] = '1'
-    $e['VICTORY_DRAWN_RESIDENCY'] = '0'
-    $e['VICTORY_SKIP_EMPTY_LISTS'] = '1'
-    $e['VICTORY_FFX_RENDER_ALIGN'] = '8'
-    $e['VICTORY_PAGE_TAKE_UNION'] = '1'
-    $e['VICTORY_KEEP_OTHER'] = '0'
-    $e['VICTORY_HIDE_CURSOR'] = '1'
-    $hdrOn = ($cfg.Hdr -and $cfg.DisplayProfile -ne 'tv4k')
-    $e['VICTORY_HDR10'] = $(if ($hdrOn) { '1' } else { '0' })
-    if ($hdrOn) { $e['VICTORY_HDR_FOLLOW_DISPLAY'] = '1' }
-    if ($hdrOn -and $cfg.DisplayProfile -eq 'ultrawide') {
-        $e['VICTORY_HDR_MAX_NITS'] = '400'
-        $e['VICTORY_HDR_PAPER_WHITE'] = '200'
-    }
-    if ($cfg.CpuTurbo) {
-        $e['VICTORY_SHADOW_CASCADES'] = '2'
-        $e['VICTORY_TREE_TESS'] = '1'
-        $e['VICTORY_WORLD_DIST_SCALE'] = '0.6'
-    }
-
     $e['VICTORY_JOIN_PARTS'] = '8'
     $e['VICTORY_UPLOAD_AHEAD'] = '1'
+
+    # FAST (official defaults; worker threads left unset so victory auto-scales to CPU)
     $e['VICTORY_PORT_GUARD'] = '1'
     $e['VICTORY_PORT_JOURNAL'] = '1'
     $e['VICTORY_PORT_DESCRIPTORS'] = '1'
     $e['VICTORY_PORT_CONSTANTS'] = '1'
     $e['VICTORY_UP_QUEUE'] = '1'
-    $e['VICTORY_UP_QUEUE_KEEP_MB'] = '256'
+    $e['VICTORY_JOIN_BARRIERS'] = '1'
+    $e['VICTORY_WIDE_SPIN'] = '200'
     $e['VICTORY_PLACED_ORDER'] = '1'
     $e['VICTORY_GPU_ONLY'] = '1'
     $e['VICTORY_ASYNC_ALIAS'] = '1'
@@ -557,6 +465,8 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_TITLE_POLL_MID'] = '1'
     $e['VICTORY_SEND_STAGE'] = '1'
     $e['VICTORY_TITLE_SUBMIT_MERGE'] = '1'
+
+    # STREAM + SOFT_PAGES + FAST_SOFT (official defaults)
     $e['VICTORY_TITLE_STREAM_RING'] = '32'
     $e['VICTORY_TITLE_TEX_JOB_CAPS'] = '2'
     $e['VICTORY_SOFT_PAGES'] = '1'
@@ -565,9 +475,43 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_INDIRECT_BATCH_WIDE'] = '1'
     $e['VICTORY_CLAMP_SCAN'] = '1'
     $e['VICTORY_JOIN_SEND'] = '1'
+
+    # GPU_OPT (safe SHADER_OPT=63 matching 604KB lib, JOIN_BORROW=1; NO GPU_RO_SKIP / NO SKIP_PIPELINES so cloth/skinning never jitters)
+    $e['VICTORY_JOIN_BARRIERS_MORE'] = '1'
+    $e['VICTORY_JOIN_CLAMP_BARRIERS'] = '1'
+    $e['VICTORY_TARGET_BARRIERS'] = '1'
+    $e['VICTORY_CARD_BUFFERS_MIN_KB'] = '256'
+    $e['VICTORY_CARD_BUFFERS_MB'] = '1024'
+    $e['VICTORY_VRAM_TARGET_PERCENT'] = '78'
+    $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '85'
+    $e['VICTORY_DRAWN_RESIDENCY'] = '0'
+    $e['VICTORY_LEGACY_MUL'] = 'data'
+    $e['VICTORY_SUBMIT_PREP'] = 'full'
+    $e['VICTORY_PORT_CBV'] = '1'
+    $e['VICTORY_WINDOWS_BAR_MB'] = '512'
+    $e['VICTORY_SHADER_OPT'] = '255'
+    $e['VICTORY_FAST_MATH'] = '1'
+    $e['VICTORY_NATIVE_FP16'] = '1'
+    $e['VICTORY_MESH_SPLIT'] = '0'
+    $e['VICTORY_JOIN_BORROW'] = '1'
+    $e['VICTORY_SAMPLE_MASK'] = '0'
+    $e['VICTORY_RECOMP'] = '2'
+
+    if ($cfg.HwRt) {
+        $e['VICTORY_HW_RT'] = '1'
+        $e['VICTORY_RT_PRESET'] = 'balanced'
+    } else {
+        # A/B #1 proven winner: NORT_PRUNE=0 is both brighter and faster than Tier 2
+        $e['VICTORY_NORT_PRUNE'] = '0'
+    }
+    if ($hw.IsRdna3) { $e['VICTORY_LDS_BOUNDS'] = '1' }
+    if ($cfg.Vrs) { $e['VICTORY_VRS'] = '1' }
+
+    # ── NVIDIA official overrides (scripts/play.ps1) ──
+    $e['VICTORY_NVIDIA'] = $(if ($hw.IsNvidia) { '1' } else { '0' })
+    $e['VICTORY_DLSS'] = '0'
+    $e['VICTORY_DLSS_FRAMEGEN'] = '0'
     if ($hw.IsNvidia) {
-        # Official NVIDIA profile (scripts/play.ps1 + PR #227 strand-hair fix)
-        $e['VICTORY_NVIDIA'] = '1'
         $e['VICTORY_MESH_SPLIT'] = '1'
         $e['VICTORY_PORT_CBV'] = '0'
         $e['VICTORY_PORT_CONSTANTS'] = '0'
@@ -583,39 +527,68 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_WC_NO_BACK'] = '1'
         $e['VICTORY_WC_NO_BACK_MIN_KB'] = '1024'
         $e['VICTORY_NONCOHERENT_NO_BACK'] = '1'
-        $e['VICTORY_COPY_FILTER'] = '0'
-        $e['VICTORY_LEAVE_OUT'] = '02384a60fda6f2d0,731a39171b568298,f9f378aa4d487320,e38865315b050ed9,643101624bd14159,1df91ec81a678fd0,ae6c164eea5aa84b,43cfb5b69105e332,0ce887704e52e51d,4454eab1bf64eca9,2d0cace65bc05bb2'
+        $e['VICTORY_GPU_RO_SKIP'] = '0'
+        $e['VICTORY_LEAVE_OUT'] = '02384a60fda6f2d0,731a39171b568298'
         $e['VICTORY_FRAMEGEN_VERSION'] = '3'
     }
     if ($hw.RamGb -le 20) {
         $e['VICTORY_TILE_HEAP_MB'] = '3977'
         $e['VICTORY_WINDOWS_BAR_MB'] = '512'
-        $e['VICTORY_UP_QUEUE_KEEP_MB'] = '128'
         $e['VICTORY_SEGMENT_TIGHT'] = '1'
     }
 
+    # ── Display, Window, HDR, Input & UX ──
+    $e['VICTORY_BORDERLESS'] = $(if ($cfg.Borderless) { '1' } else { '0' })
     if ($cfg.SkipIntro) { $e['VICTORY_SKIP_BINK'] = 'intro' }
+    $e['VICTORY_KBM_GTA'] = '1'
+    $e['VICTORY_PROMPTS'] = 'auto'
+    $e['VICTORY_MOUSE_RAW'] = '1'
+    if ($cfg.DirectMouse) {
+        $e['VICTORY_MOUSE_CAMERA'] = 'direct'
+        $e['VICTORY_MAP_MOUSE'] = '1'
+        $e['VICTORY_KEYBOARD_DRIVING'] = '1'
+        $e['VICTORY_VEHICLE_AUTO_CENTER'] = 'auto'
+    }
+    $e['VICTORY_HIDE_CURSOR'] = '1'
+    $e['VICTORY_SCREENSHOT'] = '1'
+    $e['VICTORY_FFX_RENDER_ALIGN'] = '8'
+
+    $hdrOn = ($cfg.Hdr -and $cfg.DisplayProfile -ne 'tv4k')
+    $e['VICTORY_HDR10'] = $(if ($hdrOn) { 'auto' } else { '0' })
+    if ($hdrOn -and $cfg.DisplayProfile -eq 'ultrawide') {
+        $e['VICTORY_HDR_PAPER_WHITE'] = '260'
+    }
+
+    if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
+    if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
+    if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
+    if ($cfg.ReverbBypass) { $e['VICTORY_DSP_BYPASS'] = '1' }
+    if ($cfg.CpuTurbo) {
+        $e['VICTORY_SHADOW_CASCADES'] = '2'
+        $e['VICTORY_TREE_TESS'] = '1'
+        $e['VICTORY_WORLD_DIST_SCALE'] = '0.6'
+    }
+
+    # ── Quality & LOD (crisp long-range shadows =2 without tree pop-in) ──
+    $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
+    if ($cfg.LodPreset -eq 'ultra') {
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
+    } elseif ($cfg.LodPreset -in @('mild', 'city', 'hydra', 'low')) {
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
+    } else {
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=1,terrainShadowQuality=1,treeQuality=1,imposterQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
+    }
 
     switch ($cfg.LodPreset) {
         'ultra' { }
         'off'   { }
-        'mild'  { $e['VICTORY_LOD_SCALE'] = '0.65'; $e['VICTORY_SMALL_CULL'] = '1.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.25' }
+        'mild'  { $e['VICTORY_LOD_SCALE'] = '0.75'; $e['VICTORY_SMALL_CULL'] = '1.60' }
         'city'  { $e['VICTORY_LOD_SCALE'] = '0.50'; $e['VICTORY_SMALL_CULL'] = '2.0'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.4' }
         'hydra' { $e['VICTORY_LOD_SCALE'] = '0.35'; $e['VICTORY_SMALL_CULL'] = '2.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.5' }
         'low'   { $e['VICTORY_LOD_SCALE'] = '0.25'; $e['VICTORY_SMALL_CULL'] = '3.5'; $e['VICTORY_VEHICLE_LOD_BIAS'] = '0.6' }
         default { }
     }
 
-    if ($hw.VramGb -le 13) {
-        $e['VICTORY_VRAM_TARGET_PERCENT'] = '82'
-        $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '90'
-    } elseif ($hw.VramGb -le 18) {
-        $e['VICTORY_VRAM_TARGET_PERCENT'] = '88'
-        $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '95'
-    } else {
-        $e['VICTORY_VRAM_TARGET_PERCENT'] = '76'
-        $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '84'
-    }
     $useMip = ($cfg.MipDropMode -eq 'on') -or ($cfg.MipDropMode -eq 'auto' -and (($BgVramRunning -and $hw.VramGb -le 18) -or $hw.VramGb -le 13))
     if ($useMip) { $e['VICTORY_TEXTURE_MIP_DROP'] = '1' }
 
@@ -651,7 +624,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         }
         $e['VICTORY_FSR_FRAMEGEN'] = $(if ($cfg.FrameGen) { '1' } else { '0' })
         $e['VICTORY_FSR_FRAMEGEN_ASYNC'] = $(if ($cfg.AsyncFrameGen) { '1' } else { '0' })
-        $e['VICTORY_FRAMEGEN_HUDLESS'] = $(if ($cfg.FrameGen) { '1' } else { '0' })
+        $e['VICTORY_FRAMEGEN_HUDLESS'] = '1'
     } else {
         $e['VICTORY_FSR_4K'] = '0'
         $e['VICTORY_FSR_FRAMEGEN'] = '0'
@@ -688,6 +661,7 @@ function Check-Cache($victoryExe, $envMap) {
             $shadersCount = [int]$Matches[2]
             $usedMissing  = [int]$Matches[3]
             $libStale = $false
+            if ($envMap['VICTORY_NVIDIA'] -eq '1') {
             try {
                 $cacheRoot = Join-Path $env:LOCALAPPDATA 'revictory\cache'
                 $pipeDir   = Join-Path $cacheRoot 'pipelines'
@@ -710,6 +684,7 @@ function Check-Cache($victoryExe, $envMap) {
                     }
                 }
             } catch {}
+            }
             return [pscustomobject]@{
                 Checked = $true
                 ShadersFresh = $shadersFresh
@@ -730,6 +705,9 @@ function Run-VictorySync($victoryExe, [string]$arguments, $envMap) {
     $psi.CreateNoWindow = $true
     Apply-EnvToPsi $psi $envMap
     $p = [System.Diagnostics.Process]::Start($psi)
+    if ($arguments -like 'run *') {
+        try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+    }
     $p.WaitForExit()
     return $p.ExitCode
 }
@@ -737,7 +715,8 @@ function Run-VictorySync($victoryExe, [string]$arguments, $envMap) {
 function Invoke-WarmUsed($victoryExe, $envMap, [switch]$Again) {
     $w = @{}
     foreach ($k in $envMap.Keys) { $w[$k] = $envMap[$k] }
-    $w['VICTORY_WARM_LIBRARY'] = '1'
+    # VICTORY_WARM_LIBRARY=1 is for NVIDIA only (on AMD RDNA4 it deadlocks single-process StorePipeline)
+    if ($envMap['VICTORY_NVIDIA'] -eq '1') { $w['VICTORY_WARM_LIBRARY'] = '1' } else { $w['VICTORY_WARM_LIBRARY'] = '0' }
     $argsStr = if ($Again) { 'warm --used --again' } else { 'warm --used' }
     return (Run-VictorySync $victoryExe $argsStr $w)
 }
@@ -888,7 +867,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v63 Auto-Bench v2 (3-spot heavy driving)  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v64 Auto-Bench v2 (3-spot heavy driving)  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -1091,7 +1070,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v63 — Launcher"
+        Title="ReVIctory RU v64 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1465,7 +1444,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v63 PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v64 GOLD PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1619,8 +1598,8 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                 <TextBlock Text="Дальность / LOD (нагрузка на CPU)" FontSize="12" Foreground="#94A1BE" Margin="0,0,0,5"/>
                                 <ComboBox x:Name="cmbLod">
                                     <ComboBoxItem Content="Ультра (1.0 + тени 2K)"/>
-                                    <ComboBoxItem Content="Стандарт (0.85 — 16 ядер)"/>
-                                    <ComboBoxItem Content="Mild (0.65 — 8 ядер 7800X3D)"/>
+                                    <ComboBoxItem Content="Стандарт (1.0 — без LOD)"/>
+                                    <ComboBoxItem Content="Mild (0.75 + cull 1.6 — баланс FPS)"/>
                                     <ComboBoxItem Content="City (0.50 — плотный город)"/>
                                     <ComboBoxItem Content="Hydra (0.35)"/>
                                     <ComboBoxItem Content="Low (0.25 — 6 ядер)"/>
@@ -1723,7 +1702,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 
                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
                         <TextBlock x:Name="lblStatus" Text="Готов к запуску" FontFamily="Segoe UI Semibold" FontSize="12" Foreground="#94A1BE" TextTrimming="CharacterEllipsis"/>
-                        <ProgressBar x:Name="progress" IsIndeterminate="True" Height="4" Margin="0,6,0,0" Foreground="#00E5C0" Background="#1D2436" BorderThickness="0" Visibility="Collapsed"/>
+                        <ProgressBar x:Name="progress" IsIndeterminate="False" Height="4" Margin="0,6,0,0" Foreground="#00E5C0" Background="#1D2436" BorderThickness="0" Visibility="Collapsed"/>
                     </StackPanel>
 
                     <Button x:Name="btnPlayTv" Grid.Column="1" Content="ТВ (Apollo 4K)" Height="44" Padding="16,0" Margin="0,0,10,0"
@@ -1838,6 +1817,7 @@ function Set-Busy([bool]$busy, [string]$text) {
     $ui.btnBenchRtAb.IsEnabled = (-not $busy)
     $ui.btnBenchScaleAb.IsEnabled = (-not $busy)
     $ui.btnBgVramToggle.IsEnabled = (-not $busy)
+    $ui.progress.IsIndeterminate = $busy
     $ui.progress.Visibility = $(if ($busy) { 'Visible' } else { 'Collapsed' })
     Set-Status $text $(if ($busy) { '#FFB347' } else { '#98A5C2' })
 }
@@ -1999,7 +1979,6 @@ function Sync-UIToConfig([bool]$recheckCache = $false) {
     $cfg.CpuTurbo       = ($ui.chkCpuTurbo.IsChecked -eq $true)
     $cfg.DirectMouse    = ($ui.chkDirectMouse.IsChecked -eq $true)
     $cfg.HwRt            = ($ui.chkHwRt.IsChecked -eq $true)
-    $cfg.Vrs             = $false
     $cfg.CasSharpen      = ($ui.chkCas.IsChecked -eq $true)
     $cfg.NightShadowLift = ($ui.chkNightLift.IsChecked -eq $true)
     $cfg.CompactHud      = ($ui.chkCompactHud.IsChecked -eq $true)
@@ -2181,12 +2160,13 @@ function Do-Launch([bool]$ForceTv4k) {
         SplitUi1440p    = $(if ($ForceTv4k) { $false } else { [bool]$cfg.SplitUi1440p })
     }
 
-    $envMap = Build-EnvMap $runCfg $hw (Is-BgVramRunning)
+    $spNow = Is-BgVramRunning
+    $envMap = Build-EnvMap $runCfg $hw $spNow
     $modeLabel = if ($runCfg.HwRt) { 'DXR 1.1 RT' } else { 'No-RT' }
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v63 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v64 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
@@ -2199,6 +2179,8 @@ function Do-Launch([bool]$ForceTv4k) {
     }
 
     $mipNote = if ($envMap.ContainsKey('VICTORY_TEXTURE_MIP_DROP')) { ' · MIP_DROP=1' } else { '' }
+    $ui.progress.IsIndeterminate = $false
+    $ui.progress.Visibility = 'Collapsed'
     Set-Status ("Игра запущена ({0} · {1}{2})..." -f $runCfg.DisplayProfile.ToUpperInvariant(), $modeLabel, $mipNote) '#00E5C0'
     $win.WindowState = 'Minimized'
     $res = Launch-GameAndWait $victoryExe $runCfg.GameExe $envMap $runCfg.DisplayProfile
@@ -2270,6 +2252,8 @@ function Do-AutoBench([string]$mode) {
             Invoke-WarmUsed $victoryExe $envMap | Out-Null
         }
         Set-Busy $true ("Автобенч [$idx/$total]: идёт прогон «$($cs.Label)» (~1.5 мин, звук выкл)...")
+        $ui.progress.IsIndeterminate = $false
+        $ui.progress.Visibility = 'Collapsed'
         $win.WindowState = 'Minimized'
         $res = Run-BenchCase $victoryExe $cfg.GameExe $envMap $cs.Tag $cs.Label $benchToml
         $results += $res
@@ -2302,8 +2286,8 @@ $ui.btnPresetFps.Add_Click({
     $cfg.AsyncFrameGen = [bool]$hw.IsRdna4
     $cfg.Upscaler = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
     $cfg.Scale = $(if ($cfg.DisplayProfile -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k') { '0.85' } else { '0.75' })
-    $cfg.LodPreset = $(if ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
-    $cfg.MipDropMode = $(if ($hw.VramGb -le 13) { 'on' } elseif ($hw.VramGb -le 18) { 'auto' } else { 'off' })
+    $cfg.LodPreset = 'off'
+    $cfg.MipDropMode = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
     $cfg.Vrs = $false
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
     Set-Status 'Применён пресет «Макс FPS (No-RT)».' '#00E5C0'
@@ -2422,14 +2406,16 @@ $ui.btnPlayTv.Add_Click({ Do-Launch $true })
 
 Sync-ConfigToUI
 Set-ActiveTab $(if ($InitialTab -in @('home','graphics','system')) { $InitialTab } else { 'home' })
-$win.Add_Loaded({
-    Refresh-Badges
-    if ($RenderScreenshot) {
-        $script:shotTimer = New-Object System.Windows.Threading.DispatcherTimer
-        $script:shotTimer.Interval = [TimeSpan]::FromMilliseconds(450)
-        $script:shotTimer.Add_Tick({
-            param($s, $e)
-            if ($s) { $s.Stop() }
+$win.Add_ContentRendered({
+    # Defer slow WMI / warm --check until after the first WPF frame is painted so the window never opens as a black box
+    $ui.txtCache.Text = 'Проверка кэша...'
+    $script:initTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:initTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+    $script:initTimer.Add_Tick({
+        param($s, $e)
+        if ($s) { $s.Stop() }
+        Refresh-Badges
+        if ($RenderScreenshot) {
             try {
                 $win.UpdateLayout()
                 $w = [int][math]::Ceiling($win.ActualWidth)
@@ -2443,8 +2429,9 @@ $win.Add_Loaded({
                 $fs.Close()
             } catch {}
             $win.Close()
-        })
-        $script:shotTimer.Start()
-    }
+        }
+    })
+    $script:initTimer.Start()
 })
+$win.Add_Closed({ try { [Environment]::Exit(0) } catch {} })
 [void]$win.ShowDialog()

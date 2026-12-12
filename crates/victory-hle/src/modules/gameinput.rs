@@ -4,9 +4,6 @@
 //! keyboard and mouse layer on: `victory_core::bindings`). The keyboard is a
 //! device of its own too. A poll thread turns host state into readings (a new
 //! one per change) and runs device callbacks on connect and disconnect.
-//! `VICTORY_INPUT_TIMING=1` adds one bounded line a second on where a poll's
-//! time went and how old the newest reading was when the title read it (no
-//! input values, `timing`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -28,8 +25,6 @@ use victory_core::bindings::{Action, Bindings};
 use victory_core::pad::{fallback_key, PadControl};
 
 mod hid;
-/// `VICTORY_INPUT_TIMING=1`: one bounded aggregate of input timing a second.
-mod timing;
 #[cfg(windows)]
 pub mod mousehook;
 /// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
@@ -84,49 +79,9 @@ pub(crate) fn rumble_sink() -> Option<RumbleSink> {
 
 /// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
 /// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
-///
-/// The report also feeds the direct mouse camera here, on the thread that
-/// dispatches the window's raw input: that thread's message pump is what dates
-/// the motion for the camera's even hand-out (`mousehook::pump_done`, #3706).
-/// The 8 ms poll must not add the same counts again.
 #[cfg(windows)]
 pub(crate) fn raw_mouse_input(lparam: isize) {
-    let Some((dx, dy)) = rawmouse::input(lparam) else {
-        return;
-    };
-    if dx != 0 || dy != 0 {
-        crate::vehicle::note_mouse_motion();
-    }
-    // Only while the KB+M layer's capture owns the mouse (the poll still gates
-    // whether the camera or the right stick gets it).
-    if CURSOR_LOCKED.load(Ordering::Relaxed) && mousehook::active() {
-        mousehook::add_motion(dx, dy);
-    }
-}
-
-/// Whether a `PeekMessageA` for `hwnd` and the message range `min..=max` that
-/// found nothing means the capturing window's raw input has all been
-/// dispatched: the mouse is captured, and the peek would have found a
-/// `WM_INPUT` for that window had one been queued.
-#[cfg(windows)]
-fn empty_peek_covers_capture(captured: bool, capture_hwnd: usize, hwnd: usize, min: u32, max: u32) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
-    captured
-        && capture_hwnd != 0
-        && (hwnd == 0 || hwnd == capture_hwnd)
-        && ((min == 0 && max == 0) || (min..=max).contains(&WM_INPUT))
-}
-
-/// The title's `PeekMessageA` found nothing: if that says the capturing
-/// window's raw input is dispatched, the direct camera dates the motion it
-/// brought (`mousehook::pump_done`, which takes it only from the thread that
-/// dispatches that input).
-#[cfg(windows)]
-pub(crate) fn peek_found_nothing(hwnd: usize, min: u32, max: u32) {
-    let captured = CURSOR_LOCKED.load(Ordering::Relaxed);
-    if empty_peek_covers_capture(captured, rawmouse::target(), hwnd, min, max) {
-        mousehook::pump_done();
-    }
+    rawmouse::input(lparam);
 }
 
 /// The documented errors.
@@ -148,7 +103,7 @@ const ASYNC_ENUMERATION: u32 = 1;
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
 pub(crate) const A: u32 = 0x4;
-pub(crate) const B: u32 = 0x8;
+const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
 const UP: u32 = 0x40;
@@ -197,46 +152,11 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the cursor is auto-hidden because a physical controller is actively
+/// being used; cleared on real mouse movement or clicks via [`note_mouse_activity`].
 #[cfg(windows)]
-pub(crate) mod pad_cursor;
-
-/// How long a physical pad's input burst keeps its priority (upstream's
-/// `PadActivity` window): a held control's renewed samples do not count as new
-/// gestures, so the pointer is hidden once per burst, not every poll.
-const PAD_PRIORITY_US: u64 = 300_000;
-
-/// When each pad slot last showed input (µs since [`START`]; 0: none yet).
-///
-/// A physical pad's input is read every 8 ms poll; only the *start* of a
-/// burst is a new gesture (see [`pad_cursor`]): the pointer is hidden once,
-/// and a control held for seconds does not keep re-hiding it after the mouse
-/// took it back. The priority window tells a held control from a fresh press.
-#[cfg_attr(not(windows), allow(dead_code))]
-struct PadActivity([std::sync::atomic::AtomicU64; PADS]);
-
-impl PadActivity {
-    const fn new() -> Self {
-        Self([const { std::sync::atomic::AtomicU64::new(0) }; PADS])
-    }
-
-    /// True at the start of a physical input burst on `slot` (once per burst
-    /// until its priority expires), with the priority renewed meanwhile.
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
-        if !pad_has_activity(pad) {
-            return false;
-        }
-        let previous = self.0[slot].load(Ordering::Relaxed);
-        self.0[slot].store(now.saturating_add(PAD_PRIORITY_US), Ordering::Relaxed);
-        previous <= now
-    }
-
-    /// The slot's pad is gone: its next burst is a new one.
-    fn gone(&self, slot: usize) {
-        self.0[slot].store(0, Ordering::Relaxed);
-    }
-}
-
-static PAD_ACTIVITY: PadActivity = PadActivity::new();
+static GAMEPAD_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a physical controller reading has intentional user input (above a
 /// small deadzone so idle stick drift does not hide the cursor while using KBM).
@@ -315,14 +235,15 @@ fn note_device(device: victory_core::pad::ActiveDevice) {
     }
 }
 
-/// The user moved or clicked the mouse inside the game window: prompts switch
-/// to the keyboard and mouse. The pointer itself is handed back by the window
-/// thread's [`pad_cursor`] state machine, which watches the same movement.
+/// Clears controller-driven cursor hiding when the user moves or clicks the
+/// mouse inside the game window. Returns `true` if the cursor was hidden for
+/// controller input and should be restored immediately.
 #[cfg(windows)]
-pub(crate) fn note_mouse_move() {
+pub(crate) fn note_mouse_activity() -> bool {
     if !overlay_captured() {
         note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
     }
+    GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
 }
 
 /// Whether `vk` is a gameplay key (excluding overlay / function hotkeys like
@@ -334,15 +255,15 @@ fn is_gameplay_key(vk: u8) -> bool {
     !(0x70..=0x7B).contains(&vk) && !matches!(vk, 0x13 | 0x14 | 0x2C | 0x90 | 0x91)
 }
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`) or Free-Cam flight
-/// mouse aim should hide the cursor inside the client area. Always false while
-/// the overlay menu is open so the cursor stays visible. A physical
-/// controller's gesture hides the stationary cursor through
-/// [`pad_cursor`] instead.
+/// Returns true while GTA mouse-look lock (`~` / `F2`), Free-Cam flight mouse
+/// aim, or active physical controller input should hide the cursor inside the
+/// client area. Always false while the overlay menu is open so the cursor stays visible.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
     !victory_gpu::overlay::feed::menu_open()
-        && (CURSOR_LOCKED.load(Ordering::Relaxed) || victory_gpu::overlay::feed::freecam_enabled())
+        && (CURSOR_LOCKED.load(Ordering::Relaxed)
+            || GAMEPAD_CURSOR_HIDDEN.load(Ordering::Relaxed)
+            || victory_gpu::overlay::feed::freecam_enabled())
 }
 
 /// Whether the overlay's menu or the in-world phone YouTube app has input:
@@ -1175,19 +1096,6 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// [`lock`], and how long it waited for the mutex in microseconds
-/// (`VICTORY_INPUT_TIMING`).
-fn timed_lock<T: ?Sized>(mutex: &Mutex<T>) -> (MutexGuard<'_, T>, u64) {
-    let started = Instant::now();
-    let guard = lock(mutex);
-    (guard, elapsed_us(started))
-}
-
-/// Microseconds since `started`, for the input timing window.
-fn elapsed_us(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
 // SAFETY: the back pointers are set before the hub is shared and never
 // change; what changes sits behind the mutex or is atomic.
 unsafe impl Send for Hub {}
@@ -1254,34 +1162,32 @@ impl Hub {
         let captured = overlay_captured();
         #[cfg(windows)]
         let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
-        // `VICTORY_INPUT_TIMING`: where this poll's time went.
-        let (mut source, source_wait_us) = timed_lock(&self.source);
-        let sampling_started = Instant::now();
-        let mut pads: [_; PADS] = std::array::from_fn(|slot| {
-            source.pad(slot).map(|mut pad| {
-                #[cfg(windows)]
-                if slot == 0 {
-                    if phone_capturing {
-                        drive_phone_pad(pad);
-                    } else if SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
-                        if pad.buttons & B != 0 {
-                            pad.buttons &= !B;
-                        } else {
-                            SWALLOW_B_UNTIL_RELEASE
-                                .store(false, std::sync::atomic::Ordering::Release);
+        let (mut pads, keys, mut mouse) = {
+            let mut source = lock(&self.source);
+            let pads: [_; PADS] = std::array::from_fn(|slot| {
+                source.pad(slot).map(|mut pad| {
+                    #[cfg(windows)]
+                    if slot == 0 {
+                        if phone_capturing {
+                            drive_phone_pad(pad);
+                        } else if SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+                            if pad.buttons & B != 0 {
+                                pad.buttons &= !B;
+                            } else {
+                                SWALLOW_B_UNTIL_RELEASE
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                            }
                         }
+                        drive_modmenu_pad(&mut pad, captured, phone_capturing);
                     }
-                    drive_modmenu_pad(&mut pad, captured, phone_capturing);
-                }
-                if captured { PadState::default() } else { pad }
-            })
-        });
-        let keys = if captured { Vec::new() } else { source.keys() };
-        let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
-        let mouse = source.mouse_pad(stand_in_active && !captured);
-        let sampling_us = elapsed_us(sampling_started);
-        drop(source);
-        let mut mouse = mouse;
+                    if captured { PadState::default() } else { pad }
+                })
+            });
+            let keys = if captured { Vec::new() } else { source.keys() };
+            let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+            let mouse = source.mouse_pad(stand_in_active && !captured);
+            (pads, keys, mouse)
+        };
         // The world map's clicks (`VICTORY_MAP_MOUSE=1`) press the pad as in
         // play; the title still reads nothing while the overlay's menu is up.
         #[cfg(windows)]
@@ -1304,45 +1210,26 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
-        let publication_started = Instant::now();
-        let (events, publication_wait_us) = {
-            let (mut state, wait_us) = timed_lock(&self.state);
-            let events = state.poll(&self.devices, self.one_pad, pads, keys, mouse);
-            (events, wait_us)
-        };
-        let publication_us = elapsed_us(publication_started);
-        let (callback_us, callback_wait_us) = self.deliver(events);
-        timing::poll(
-            sampling_us,
-            publication_us,
-            callback_us,
-            source_wait_us
-                .saturating_add(publication_wait_us)
-                .saturating_add(callback_wait_us),
-        );
-        timing::log_if_due();
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        self.deliver(events);
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
     /// unregistered since the event was taken does not run, and
-    /// `UnregisterCallback` waits for one that runs. Returns the microseconds
-    /// spent in the callbacks, and those spent waiting for the state lock
-    /// (`VICTORY_INPUT_TIMING`).
-    fn deliver(&self, events: Vec<Event>) -> (u64, u64) {
+    /// `UnregisterCallback` waits for one that runs.
+    fn deliver(&self, events: Vec<Event>) {
         let me = std::thread::current().id();
-        let mut callback_us = 0u64;
-        let mut lock_wait_us = 0u64;
         for e in events {
             let r = e.registration;
             {
-                let (mut state, wait_us) = timed_lock(&self.state);
-                lock_wait_us = lock_wait_us.saturating_add(wait_us);
+                let mut state = self.state();
                 if !state.callbacks.iter().any(|c| c.token == r.token) {
                     continue;
                 }
                 state.running.push((r.token, me));
             }
-            let started = Instant::now();
             (r.callback)(
                 r.token,
                 r.context as *mut c_void,
@@ -1351,15 +1238,12 @@ impl Hub {
                 e.current,
                 e.previous,
             );
-            callback_us = callback_us.saturating_add(elapsed_us(started));
-            let (mut state, wait_us) = timed_lock(&self.state);
-            lock_wait_us = lock_wait_us.saturating_add(wait_us);
+            let mut state = self.state();
             if let Some(i) = state.running.iter().position(|&x| x == (r.token, me)) {
                 state.running.swap_remove(i);
             }
             self.returned.notify_all();
         }
-        (callback_us, lock_wait_us)
     }
 
     fn index(&self, device: *const Device) -> Option<usize> {
@@ -1550,11 +1434,6 @@ extern "system" fn current_reading(
             Some(i) => newest(i),
         }
     };
-    // `VICTORY_INPUT_TIMING`: how old the newest reading is when the title
-    // asks for it (its consumer lag). No input value is read here.
-    if let Some(reading) = found {
-        timing::read_age(now().saturating_sub(reading.timestamp));
-    }
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
@@ -1721,7 +1600,7 @@ extern "system" fn register_device(
         // SAFETY: checked non-null.
         unsafe { out.write(registration.token) };
     }
-    let _ = hub.deliver(found);
+    hub.deliver(found);
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
@@ -2289,9 +2168,8 @@ mod host {
                 }
                 None => {
                     let Some((pad, is_sony)) = self.hid(slot) else {
-                        // The slot's pad is gone: its next sample/burst is a new one.
+                        // The slot's pad is gone: its next sample is a new one.
                         self.pad_before[slot] = PadState::default();
-                        PAD_ACTIVITY.gone(slot);
                         return None;
                     };
                     let kind = if is_sony {
@@ -2302,11 +2180,12 @@ mod host {
                     (pad, kind)
                 }
             };
-            // Only a *new* push switches the prompts (#658); only the start of
-            // a burst is a new cursor-hiding gesture (#3562).
+            // Only a *new* push switches the prompts (#658): a held control's
+            // renewed packets, a resting stick's drift and a release are not
+            // the player picking the pad up, so a key or mouse that is still
+            // in use keeps the prompts.
             let switching = pad_activity(&self.pad_before[slot], &pad);
             self.pad_before[slot] = pad;
-            let burst = PAD_ACTIVITY.observe(slot, &pad, now());
             if pad_has_activity(&pad)
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
@@ -2314,15 +2193,14 @@ mod host {
                 if switching {
                     note_device(device_kind);
                 }
-                // Auto mode, the KB+M layer on and the game in front: the
-                // stationary Windows pointer is hidden over the client until
-                // the mouse moves (see `pad_cursor`). #3562.
-                #[cfg(windows)]
-                if burst
-                    && gta_kbm()
-                    && let Some(hwnd) = foreground_window()
+                if let Some(hwnd) = foreground_window()
+                    && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
                 {
-                    super::pad_cursor::queue(hwnd as usize);
+                    let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                    // SAFETY: asynchronous post to our own process's foreground window.
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                    }
                 }
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -2568,11 +2446,9 @@ mod host {
                 self.raw_live = raw_counts.is_some() && self.mouse_locked;
                 if self.mouse_locked {
                     raw = (dx, dy);
-                    if (dx != 0 || dy != 0) && !self.raw_live {
+                    if dx != 0 || dy != 0 {
                         // The vehicle camera's `auto` mode holds it free for
-                        // 1.5 s after the mouse moved (`crate::vehicle`). The
-                        // raw path noted this already in `raw_mouse_input`, on
-                        // the window thread.
+                        // 1.5 s after the mouse moved (`crate::vehicle`).
                         crate::vehicle::note_mouse_motion();
                     }
                     self.mouse_look
@@ -2588,18 +2464,13 @@ mod host {
 
             // `VICTORY_MOUSE_CAMERA` (requires `VICTORY_KBM_GTA=1`): while the
             // title asks for its look camera and no wheel or menu may be up,
-            // the motion goes to the camera hook and the right stick reads
+            // the raw counts go to the camera hook and the right stick reads
             // rest. Otherwise the counts stay on the stick as before, and
             // anything banked is dropped so the view cannot jump later.
-            // The raw path already fed the camera in `raw_mouse_input` (window
-            // thread, whose pump dates the motion); the cursor fallback feeds it
-            // here, from the poll thread.
             if self.mouse_locked && super::mousehook::active() {
                 super::mousehook::refresh_radial_wheel_cache();
                 if super::mousehook::camera_live() {
-                    if !self.raw_live {
-                        super::mousehook::add_motion(raw.0, raw.1);
-                    }
+                    super::mousehook::add_motion(raw.0, raw.1);
                     right_x = 0.0;
                     right_y = 0.0;
                 } else {
@@ -3354,49 +3225,15 @@ mod tests {
             right_trigger: 0.20,
             ..Default::default()
         }));
-    }
 
-    #[test]
-    fn only_the_start_of_a_controller_burst_is_a_new_cursor_gesture() {
-        // #3562: a held control renews its priority every poll but is one
-        // gesture; a fresh press after the burst expires (or after the pad
-        // was gone) is a new one.
-        let activity = PadActivity::new();
-        let pressed = PadState {
-            buttons: A,
-            ..Default::default()
-        };
-        assert!(
-            !activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10),
-            "drift is not a gesture"
-        );
-        assert!(activity.observe(0, &pressed, 100), "the first press is");
-        assert!(!activity.observe(0, &pressed, 101), "a held control is not a new one");
-        // Polling a held, unchanged packet renews the priority, so it stays
-        // one burst while held.
-        assert!(!activity.observe(0, &pressed, 290_100));
-        // Another slot's burst is its own gesture.
-        assert!(activity.observe(1, &pressed, 300_000));
-        // A pad that left and came back starts a new burst.
-        activity.gone(0);
-        assert!(activity.observe(0, &pressed, 599_999));
-        // A release is not a gesture, and after the priority expires the next
-        // press is a new one.
-        assert!(!activity.observe(0, &PadState::default(), 599_999));
-        assert!(activity.observe(0, &pressed, 900_299));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_mouse_look_lock_is_what_locks_the_cursor() {
-        // #3562 moved controller-gesture hiding out of this switch: it is the
-        // pad_cursor state machine's now, so the mouse-look lock is the only
-        // thing this answers (besides Free-Cam and the overlay's own hide).
-        CURSOR_LOCKED.store(false, Ordering::Release);
-        assert!(!cursor_locked());
-        CURSOR_LOCKED.store(true, Ordering::Release);
-        assert!(cursor_locked());
-        CURSOR_LOCKED.store(false, Ordering::Release);
+        #[cfg(windows)]
+        {
+            GAMEPAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+            assert!(cursor_locked());
+            assert!(note_mouse_activity());
+            assert!(!note_mouse_activity());
+            assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        }
     }
 
     // The prompt-input detection of upstream #658: only a new push or a new
@@ -3490,27 +3327,5 @@ mod tests {
         let mut spin = WheelPresses::default();
         assert_eq!(spin.step(120 * 20, t), Some(KEY_WHEEL_UP));
         assert_eq!(spin.waiting, WheelPresses::MOST_WAITING - 1);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_empty_peek_dates_the_motion_only_when_it_covers_the_capturing_windows_input() {
-        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-        let window = 0x1234;
-        // Unfiltered, or for the capturing window, or a range that holds
-        // `WM_INPUT`.
-        assert!(empty_peek_covers_capture(true, window, 0, 0, 0));
-        assert!(empty_peek_covers_capture(true, window, window, 0, 0));
-        assert!(empty_peek_covers_capture(true, window, 0, wm::WM_INPUT, wm::WM_INPUT));
-        assert!(empty_peek_covers_capture(true, window, 0, 0x00f0, 0x0109));
-        // Not captured, or no capturing window.
-        assert!(!empty_peek_covers_capture(false, window, 0, 0, 0));
-        assert!(!empty_peek_covers_capture(true, 0, 0, 0, 0));
-        // Another window's messages, or the thread's own only (`-1`).
-        assert!(!empty_peek_covers_capture(true, window, 0x5678, 0, 0));
-        assert!(!empty_peek_covers_capture(true, window, usize::MAX, 0, 0));
-        // A range without `WM_INPUT`: raw input may still be queued.
-        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109));
-        assert!(!empty_peek_covers_capture(true, window, 0, wm::WM_QUIT, wm::WM_QUIT));
     }
 }

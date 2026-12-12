@@ -1767,6 +1767,13 @@ mod title {
                     crate::known_pipelines::flush();
                     victory_recomp::log_summary();
                     std::thread::sleep(Duration::from_millis(500));
+                    #[cfg(pgo_gen)]
+                    {
+                        unsafe extern "C" {
+                            fn __llvm_profile_write_file() -> i32;
+                        }
+                        let _ = unsafe { __llvm_profile_write_file() };
+                    }
                     // SAFETY: intentional clean benchmark termination after flushing caches/logs.
                     unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
                 }

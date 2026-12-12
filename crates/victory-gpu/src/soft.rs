@@ -512,6 +512,21 @@ pub(crate) fn quiet_lost(pages: &[usize]) {
     }
 }
 
+/// Clears [`QUIET`] for any page in `pages` currently shown by the soft table,
+/// using a single leading `SeqCst` fence for the batch.
+pub(crate) fn quiet_lost_if_soft(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    for &page in pages {
+        if SOFT.get(page) {
+            let _lock = quiet_lock(page);
+            QUIET.set(page, false);
+        }
+    }
+}
+
 /// The guards opened view block `block`, which other views' guards counted
 /// on (noted aliased), with no write of the title's: a view of its physical
 /// page was mapped (`crate::watch`'s `views_mapped`), so it is writable
@@ -1451,8 +1466,9 @@ fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) ->
     for &(first, last) in &page_ranges {
         waiting_all.extend(waiting(first, last));
     }
+    let merged_bytes: Vec<(usize, usize)> = page_ranges.iter().map(|&(a, b)| (a * PAGE, b * PAGE)).collect();
     let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(ranges, parallel) {
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(&merged_bytes, parallel) {
         if opened {
             done.push(page / PAGE);
         }

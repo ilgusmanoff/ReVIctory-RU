@@ -20,10 +20,6 @@ pub mod achieve;
 pub mod antilag;
 #[cfg(windows)]
 mod ambient;
-/// Our stand-in compute work on the async compute queue
-/// (`VICTORY_ASYNC_COMPUTE=1`), beside the drawing queue.
-#[cfg(windows)]
-mod async_compute;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
@@ -96,22 +92,11 @@ mod live;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
-/// VRR-aware pacing (`VICTORY_VRR`): whether the fixed frame ticks or the
-/// waitable present paces the run ([`crate::frame`], [`crate::host`]).
-pub mod pacing;
 #[cfg(windows)]
 pub mod phone_screen;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
-/// The PNG writer the diagnostic dumps and the F12 screenshot share.
-#[cfg(windows)]
-mod png;
-/// F12 screenshots: the next presented full-size frame saved as a PNG.
-#[cfg(windows)]
-pub mod screenshot;
-/// In-game problem marking (numpad 1-9) and the scrubbed problem report.
-pub mod problem;
 #[cfg(windows)]
 mod card_pool;
 mod shared_pool;
@@ -123,10 +108,6 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
-#[cfg(windows)]
-mod lastop;
-#[cfg(windows)]
-mod freeze;
 pub(crate) mod queues;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -150,8 +131,6 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod soft;
-#[cfg(windows)]
-mod stage;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -186,8 +165,6 @@ mod texback;
 pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
 pub use host::on_failure;
-#[cfg(windows)]
-pub use freeze::{freeze_snapshot, frames_presented};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -239,7 +216,10 @@ pub fn bench_sample_end() -> Vec<f64> {
 #[cfg(windows)]
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_soft_views_batch,
+    title_memory_view, title_memory_views_batch,
+};
 #[cfg(windows)]
 pub use soft::{
     Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
@@ -260,8 +240,9 @@ pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_of,
-    title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_remapping_of_ranges,
-    title_memory_splitting, title_memory_unmapping, title_memory_watched, title_memory_written,
-    title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
+    kernel_writing, pages_written_beside, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of,
+    title_memory_remapping_of_ranges, title_memory_soft_remapped_batch, title_memory_splitting,
+    title_memory_unmapping, title_memory_watched, title_memory_written, title_memory_gpu_only,
+    title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

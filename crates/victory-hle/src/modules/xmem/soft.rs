@@ -795,14 +795,13 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     }
     // Keep `changed` in ascending address order for `runs(...)` coalescing below.
     changed.sort_unstable_by_key(|c| c.0);
-    // Notify GPU soft-table state OUTSIDE shard write locks in one batched call so
-    // refresh/texture readers are never stalled behind GPU `STAMPS` / `FINALS` /
-    // descriptor locks. Newly-added entries stay `busy = true` across this call
-    // so `map_now()` cannot race ahead and flip `SOFT` before the batch completes.
-    {
-        let _clear_busy = ClearAddedBusy(&soft_added);
-        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
-    }
+    // Notify GPU soft-table state and register views OUTSIDE shard write locks
+    // while keeping newly-added entries `busy = true` until `title_memory_views_batch`
+    // completes so `map_now()` / `victory-maps` cannot map a writable CPU view
+    // before `SOFT` and `inplace::VIEWS` are both published (and drop `_clear_busy`
+    // right before `told()`, whose `told_mapped()` waits on `e.busy`).
+    let clear_busy = ClearAddedBusy(&soft_added);
+    victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
     // A page that shows another now and whose old view is still to be unmapped
     // (by this call or an earlier one): the view first (no table lock held, and nobody maps the page meanwhile but
     // who finds it settled: the entry is not told of yet, and a fault there
@@ -836,18 +835,17 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             }
         }
     }
-    for (at, n) in runs(changed.iter().map(|c| c.0)) {
-        victory_gpu::title_memory_unmapping(at, n * PAGE);
-    }
-    for (at, n) in runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0)) {
-        victory_gpu::title_memory_remapped(at, n * PAGE);
-    }
+    let all_runs = runs(changed.iter().map(|c| c.0));
     let shown = runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0));
-    for (at, _, new) in changed {
-        if let Some(new) = new {
-            victory_gpu::title_memory_view(at, PAGE, new.section.handle as usize, (new.index * PAGE) as u64);
-        }
-    }
+    let unmapped_bytes: Vec<(usize, usize)> = all_runs.iter().map(|&(at, n)| (at, n * PAGE)).collect();
+    let views_batch: Vec<(usize, usize, usize, u64)> = changed
+        .into_iter()
+        .filter_map(|(at, _, new)| {
+            new.map(|new| (at, PAGE, new.section.handle as usize, (new.index * PAGE) as u64))
+        })
+        .collect();
+    victory_gpu::title_memory_soft_remapped_batch(&unmapped_bytes, &views_batch);
+    drop(clear_busy);
     for (at, n) in shown {
         told(at, n);
     }
@@ -1219,10 +1217,8 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
         drop(table);
         si = send;
     }
-    {
-        let _clear_busy = ClearAddedBusy(&soft_added);
-        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
-    }
+    let clear_busy = ClearAddedBusy(&soft_added);
+    victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
     // addresses told at once, as their guards' lock is waited for each time.
@@ -1247,22 +1243,15 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             }
         }
     }
-    for (at, n) in all_runs {
-        victory_gpu::title_memory_unmapping(at, n * PAGE);
-    }
-    for &(at, n) in &shown {
-        victory_gpu::title_memory_remapped(at, n * PAGE);
-    }
-    for (at, _, new) in changed {
-        if let Some(new) = new {
-            victory_gpu::title_memory_view(
-                at,
-                PAGE,
-                new.section.handle as usize,
-                (new.index * PAGE) as u64,
-            );
-        }
-    }
+    let unmapped_bytes: Vec<(usize, usize)> = all_runs.iter().map(|&(at, n)| (at, n * PAGE)).collect();
+    let views_batch: Vec<(usize, usize, usize, u64)> = changed
+        .into_iter()
+        .filter_map(|(at, _, new)| {
+            new.map(|new| (at, PAGE, new.section.handle as usize, (new.index * PAGE) as u64))
+        })
+        .collect();
+    victory_gpu::title_memory_soft_remapped_batch(&unmapped_bytes, &views_batch);
+    drop(clear_busy);
     for (at, n) in shown {
         told(at, n);
     }

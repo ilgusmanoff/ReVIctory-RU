@@ -333,9 +333,9 @@ fn per_adapter_from(value: Option<&str>) -> bool {
 }
 
 /// The `(library, next)` filenames for `key` in the pipeline cache
-/// directory: one name per adapter, driver, and HWRT mode so `No-RT` and
-/// `VICTORY_HW_RT=1` keep separate pipeline libraries instead of wiping each
-/// other on toggle. With `per_adapter` off
+/// directory: one name per adapter and driver, so two adapters (an
+/// integrated one and a discrete one, two cards) keep a library each instead
+/// of replacing the other's file. With `per_adapter` off
 /// (`VICTORY_LIBRARY_PER_ADAPTER=0`), the shared names of earlier versions,
 /// which every adapter uses.
 fn library_names_with(per_adapter: bool, key: Option<&AdapterKey>, hwrt: bool) -> (String, String) {
@@ -774,6 +774,12 @@ pub(crate) fn trim() {
     {
         return;
     }
+    // Skip working-set trimming when ample physical RAM is free (>= 8 GiB):
+    // unlocking the pipeline library view only forces soft page faults during
+    // later gameplay `LoadPipeline` calls.
+    if crate::host::available_physical_ram().is_some_and(|avail| avail >= (8u64 << 30)) {
+        return;
+    }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
@@ -1116,25 +1122,79 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
+const EARLY_SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+const EARLY_SAVE_ADDED: u64 = 64;
+
+fn should_save_periodic(
+    elapsed: Option<std::time::Duration>,
+    added: u64,
+    used_changed: bool,
+) -> bool {
+    if added == 0 && !used_changed {
+        return false;
+    }
+    let Some(elapsed) = elapsed else {
+        return true;
+    };
+    if added >= EARLY_SAVE_ADDED && elapsed >= EARLY_SAVE_AFTER {
+        return true;
+    }
+    elapsed >= SAVE_EVERY
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and `SAVE_EVERY` (or `EARLY_SAVE_AFTER` for bulk additions) has
+/// passed (or `now`). Periodic (`now == false`) saves run asynchronously on a
+/// lowest-priority thread so they never block pipeline compile/screen workers
+/// or stall `LoadPipeline` / `StorePipeline` during gameplay.
 pub(crate) fn save(now: bool) {
-    // Before the library's own early returns: the drawn list is saved on the
-    // same interval and at exit even when this run made no host pipeline.
-    super::known::drawn::save(now);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    // Every minute instead of every 20 s: serialising a ~1 GB library and
-    // rewriting early/slow lists contends with streaming I/O, and shutdown
-    // always flushes everything (`save(true)`).
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+    static SAVING_BG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
+    if !now {
+        // Fast lock-free check before taking `LAST` or `saving.write()`.
+        let added = library.added.load(Ordering::Relaxed);
+        let used_changed = USED_CHANGED.load(Ordering::Relaxed);
+        if added == 0 && !used_changed {
+            return;
+        }
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let elapsed = last.map(|t| t.elapsed());
+        let added = library.added.load(Ordering::Relaxed);
+        let used_changed = USED_CHANGED.load(Ordering::Relaxed);
+        if !should_save_periodic(elapsed, added, used_changed) {
+            return;
+        }
+        if SAVING_BG.swap(true, Ordering::AcqRel) {
             return;
         }
         *last = Some(std::time::Instant::now());
+        drop(last);
+        let spawned = std::thread::Builder::new()
+            .name("victory-pipe-save".into())
+            .spawn(move || {
+                // SAFETY: lowering our own background saver thread priority.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                save_sync(dir, library);
+                SAVING_BG.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            SAVING_BG.store(false, Ordering::Release);
+        }
+        return;
     }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(std::time::Instant::now());
+    }
+    save_sync(dir, library);
+}
+
+fn save_sync(dir: &std::path::Path, library: &Library) {
     let _saving = crate::timeline::span("pipeline: save the library and early list");
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
@@ -1143,14 +1203,19 @@ pub(crate) fn save(now: bool) {
     let (base_file, base_next) = active_names();
     let (delta_file, delta_next) = delta_names(base_file);
     // When `base` is loaded, only serialize the small `delta` library instead
-    // of rewriting the entire 800 MB – 1.35 GB `base` file every minute.
+    // of rewriting the entire 800 MB – 1.35 GB `base` file every save.
     let (save_file, save_next): (&str, &str) = if library.base.is_some() {
         (&delta_file, &delta_next)
     } else {
         (base_file.as_str(), base_next.as_str())
     };
     let tmp = dir.join(save_file).with_extension("tmp");
-    let bytes = {
+    let bytes = if library.added.load(Ordering::Relaxed) == 0 {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        0
+    } else {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -1177,7 +1242,7 @@ pub(crate) fn save(now: bool) {
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let used: Vec<String> = used_read().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library_names(dir, &tmp, save_file, save_next) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // The translator that wrote it ([`made_by_another_build`]): written with
@@ -1273,9 +1338,8 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
-/// Skipped when the file holds `bytes` already (the drawn list reuses it too,
-/// so its unchanged saves cost nothing).
-pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Skipped when the file holds `bytes` already.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
@@ -1358,22 +1422,30 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static USED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
-    if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
-            .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
-        EARLY_LISTED.store(set.len() as u64, Ordering::Relaxed);
-        *used = Some(set);
+fn used_read() -> std::sync::RwLockReadGuard<'static, Option<HashSet<String>>> {
+    {
+        let r = USED.read().unwrap_or_else(|e| e.into_inner());
+        if r.is_some() {
+            return r;
+        }
     }
-    used
+    {
+        let mut w = USED.write().unwrap_or_else(|e| e.into_inner());
+        if w.is_none() {
+            let listed = DIR
+                .get()
+                .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
+                .unwrap_or_default();
+            let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+            tracing::info!(pipelines = set.len(), "title pipelines to start early");
+            EARLY_LISTED.store(set.len() as u64, Ordering::Relaxed);
+            *w = Some(set);
+        }
+    }
+    USED.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -1386,22 +1458,24 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    used_read().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// A draw or dispatch requested the title pipeline with `key` and the host
-/// pipeline with replacement-aware `warm_key`.
-pub(crate) fn note_used(key: &str, warm_key: &str) {
+/// A draw or dispatch requested the title pipeline with `key`.
+pub(crate) fn note_used(key: &str) {
     {
-        let mut used = used();
-        let set = used.get_or_insert_with(HashSet::new);
-        if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-            USED_CHANGED.store(true, Ordering::Relaxed);
+        let r = used_read();
+        if let Some(set) = r.as_ref()
+            && (set.len() >= EARLY_MAX || set.contains(key))
+        {
+            return;
         }
     }
-    // (After the early list's lock: a due save writes the drawn file, and the
-    // title's other first uses keep their list meanwhile.)
-    super::known::drawn::note(warm_key);
+    let mut w = USED.write().unwrap_or_else(|e| e.into_inner());
+    let set = w.get_or_insert_with(HashSet::new);
+    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -1823,5 +1897,19 @@ mod tests {
             static_sampler_policy(true, true, Some(&[0, 3]), Some(true)),
             (false, "static samplers at [0, 3]".to_owned())
         );
+    }
+
+    #[test]
+    fn periodic_save_flushes_bulk_startup_additions_early() {
+        use std::time::Duration;
+        assert!(!should_save_periodic(None, 0, false));
+        assert!(should_save_periodic(None, 1, false));
+        assert!(should_save_periodic(None, 0, true));
+        assert!(!should_save_periodic(Some(Duration::from_secs(19)), 64, false));
+        assert!(should_save_periodic(Some(Duration::from_secs(20)), 64, false));
+        assert!(should_save_periodic(Some(Duration::from_secs(25)), 3162, false));
+        assert!(!should_save_periodic(Some(Duration::from_secs(25)), 63, true));
+        assert!(!should_save_periodic(Some(Duration::from_secs(179)), 10, true));
+        assert!(should_save_periodic(Some(Duration::from_secs(180)), 10, true));
     }
 }

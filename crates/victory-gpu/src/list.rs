@@ -889,8 +889,6 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
-    #[cfg(windows)]
-    crate::lastop::note(8);
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if crate::phone_screen::is_youtube_open() {
@@ -1026,8 +1024,6 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(windows)]
-    crate::lastop::note(9);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1699,9 +1695,6 @@ fn read_back(
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
-    // Counted and planned by the async schedule (`VICTORY_ASYNC_SCHED=1`);
-    // the copy itself stays in this list in this slice (its docs say why).
-    crate::host::async_sched::note_readback(bytes);
     Ok(())
 }
 
@@ -2442,21 +2435,18 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        crate::lastop::note(5);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        crate::lastop::note(6);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        crate::lastop::note(7);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();

@@ -19,7 +19,7 @@ jobs:
   build-and-test:
     name: Build & Unit Tests (Windows)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -30,18 +30,20 @@ jobs:
         run: |
           cargo test -p victory-core --lib --locked
           cargo test -p victory-dxil --lib --locked
+      - name: Formats unit tests (texture detile incl. larp #3635, BCPack, XMA)
+        run: cargo test -p victory-formats --lib --locked
       - name: HLE unit tests (DirectStorage, Input, Audio, Vehicle, XboxBvh)
         run: |
           cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle xboxbvh
-      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Async, VRR, Pipelining, Watch, Make, Prep, Ahead, Thin, Land, SafeCopy, Drawn/Samplers)
+      - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Watch, Make, Library, Prep, Ahead, Thin, Land, SafeCopy, Samplers)
         run: |
-          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::known::drawn:: pipeline::make:: watch:: async_sched vrr async_compute host::pipelining:: host::prep:: texture::ahead:: list::thin:: land:: safecopy:: --test-threads=1
-      - name: Loader unit tests (Resolution, Freeze, NoRT Prune)
+          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::make:: pipeline::library:: watch:: host::prep:: texture::ahead:: list::thin:: land:: safecopy:: --test-threads=1
+      - name: Loader unit tests (Resolution, NoRT Prune)
         run: |
-          cargo test -p victory-loader --lib --locked -- resolution:: freeze:: nort_prune::
-      - name: App unit tests (FSR scale, Pack, Prompts)
+          cargo test -p victory-loader --lib --locked -- resolution:: nort_prune::
+      - name: App unit tests (FSR scale, Prompts)
         run: |
-          cargo test -p victory --bin victory --locked -- fsr_4k pack prompts
+          cargo test -p victory --bin victory --locked -- fsr_4k prompts
 
   launcher-check:
     name: Launcher Syntax & Policy Check

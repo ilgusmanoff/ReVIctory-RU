@@ -112,7 +112,7 @@ impl Front {
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
@@ -135,20 +135,26 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, closing: bool) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
+            if closing {
+                recording.front_closed.store(true, Release);
+            }
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let seq = recording.handed.fetch_add(1, Relaxed);
-        if crate::live::THIN_SPLIT_CHECK.get() || crate::live::THIN_SPLIT.get() {
+        // Eager `victory-ahead` threads only run for `THIN_SPLIT_CHECK`;
+        // `THIN_SPLIT` reconstructs `TitleShadow` on demand inside
+        // `Recording::split` with zero `words.clone()` on normal lists.
+        if crate::live::THIN_SPLIT_CHECK.get() {
             ahead_hand(recording, seq, words.clone());
         }
         // (Once the recording is split, what follows goes to the second
@@ -163,6 +169,9 @@ impl Front {
                     Some(child) => child,
                     None => {
                         inner.chunks.push_back(words);
+                        if closing {
+                            recording.front_closed.store(true, Release);
+                        }
                         break !std::mem::replace(&mut inner.scheduled, true);
                     }
                 }
@@ -177,10 +186,11 @@ impl Front {
                 let _ready = held(&READY);
                 held(&URGENT).push_back(recording.clone());
                 URGENT_LEN.fetch_add(1, Relaxed);
+                notify_urgent();
             } else {
                 held(&READY).push_back(recording.clone());
+                READY_WORK.notify_one();
             }
-            WORK.notify_one();
         }
     }
 
@@ -190,10 +200,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        if let Some(recording) = &self.recording {
-            recording.front_closed.store(true, Release);
-        }
-        self.hand_over();
+        self.hand_over(true);
     }
 }
 
@@ -420,6 +427,38 @@ fn try_pop_urgent() -> Option<Arc<Recording>> {
     Some(r)
 }
 
+/// Helps translate one waiting recording belonging to `targets` (if any is
+/// still queued in `URGENT` or `READY`, avoiding pulling an unrelated later
+/// recording while the blocking head list is already actively translating on a
+/// worker). Yields between chunks as soon as `stop()` returns true.
+pub(crate) fn help_one_matching(targets: &[Arc<Recording>], stop: &dyn Fn() -> bool) -> bool {
+    if TRANSLATOR.get() || targets.is_empty() {
+        return false;
+    }
+    let picked = {
+        let mut ready = held(&READY);
+        let mut urgent = held(&URGENT);
+        if let Some(pos) = urgent.iter().position(|r| r.matches_any(targets)) {
+            let r = urgent.remove(pos).unwrap();
+            URGENT_LEN.fetch_sub(1, Relaxed);
+            Some(r)
+        } else if let Some(pos) = ready.iter().position(|r| r.matches_any(targets)) {
+            ready.remove(pos)
+        } else {
+            None
+        }
+    };
+    let Some(target) = picked else {
+        return false;
+    };
+    target.picked();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target.run_until(stop))).is_err() {
+        crate::host::fail(format_args!("victory-submit panicked helping translate a blocking list"));
+    }
+    crate::host::flush_retired_local();
+    true
+}
+
 /// The title submitted `recording`: if it waits among [`READY`], it is
 /// translated before them.
 fn hurry(recording: &Arc<Recording>) {
@@ -433,142 +472,18 @@ fn hurry(recording: &Arc<Recording>) {
         held(&URGENT).push_back(r);
         URGENT_LEN.fetch_add(1, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
-        // A translator the limiter left waiting may be asleep on `WORK`
-        // while `READY` is not empty: wake it for the submitted one now
-        // queued ahead of them.
-        WORK.notify_one();
+        notify_urgent();
     }
 }
 
 /// Recordings moved ahead since the last line ([`hurry`]).
 static HURRIED: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_SPECULATIVE_ADMISSION` (on by default; `0`: today's admission,
-/// the old choices): whether speculative work is held back while a list the
-/// title submitted or a mandatory wide (refresh) batch waits
-/// (`proposal.md`, "CPU load and frame-time spikes").
-///
-/// The limiter defers three kinds of work, in this order:
-///
-/// 1. unsubmitted list translations: a translating thread takes no new
-///    unsubmitted recording ([`take_next`]), the submitted ones first as
-///    always;
-/// 2. descriptor record revalidation: the asking thread runs the records
-///    pool's spread alone instead of admitting it to the kept helpers
-///    (`crate::land::each_view`), so no helper competes for a core;
-/// 3. the wide plan made beside a submission (`crate::shadow::wide_spawn`):
-///    it is left to the submission, which folds the list fronts it needs
-///    later (`crate::host::front::Plan::take`), keeping the wide threads for
-///    the refresh flush a submission waits on.
-///
-/// Pool sizes, thread names and the submitted lists' queue priority are not
-/// changed; the counters ([`admission_line`]) say what was deferred.
-fn admission_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| admission_enabled(std::env::var("VICTORY_SPECULATIVE_ADMISSION").ok().as_deref()))
-}
-
-/// Whether the switch's value turns the limiter on: unset or any value but
-/// `0`, which is the off arm (today's admission).
-fn admission_enabled(setting: Option<&str>) -> bool {
-    setting.is_none_or(|v| v != "0")
-}
-
-/// Whether the limiter holds speculative work back: the switch is on and a
-/// submitted list or a refresh batch is waiting (the on arm of the test; the
-/// off arm is [`admission_enabled`] saying `false`).
-fn limiter_engaged(on: bool, submitted_waiting: bool, refresh_waiting: bool) -> bool {
-    on && (submitted_waiting || refresh_waiting)
-}
-
-/// Whether speculative admission is limited now ([`limiter_engaged`]).
-pub(crate) fn speculative_admission() -> bool {
-    limiter_engaged(admission_on(), submitted_waiting(), crate::shadow::refresh_waiting())
-}
-
-/// Whether a list the title submitted waits for a translating thread.
-pub(crate) fn submitted_waiting() -> bool {
-    URGENT_LEN.load(Relaxed) > 0
-}
-
-/// Since the last frame line: what the limiter deferred, by category in the
-/// order it defers them ([`DEFER_LIST`], [`DEFER_DESCRIPTORS`],
-/// [`DEFER_WIDE_PLAN`]).
-static DEFERRED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Of those deferrals: jobs kept off a pool, run by the asking thread
-/// (`[0]`, descriptor records) or left to the submission (`[1]`, the plan).
-static KEPT_JOBS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// [`DEFERRED`]'s categories, in the order the limiter defers them.
-pub(crate) const DEFER_LIST: usize = 0;
-pub(crate) const DEFER_DESCRIPTORS: usize = 1;
-pub(crate) const DEFER_WIDE_PLAN: usize = 2;
-
-/// One speculative admission the limiter left undone, with the jobs it kept
-/// off a pool.
-pub(crate) fn deferred(category: usize, jobs: u64) {
-    DEFERRED[category].fetch_add(1, Relaxed);
-    if category > DEFER_LIST {
-        KEPT_JOBS[category - 1].fetch_add(jobs, Relaxed);
-    }
-}
-
-/// Translating threads the limiter left waiting for the pressure to end
-/// ([`wake_translators`] only wakes these, not the threads merely idle).
-static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// A wide batch ended or a list was submitted: translating threads the
-/// limiter left waiting look again.
-pub(crate) fn wake_translators() {
-    if admission_on() && HELD.load(Acquire) > 0 {
-        WORK.notify_all();
-    }
-}
-
-/// What [`take_next`] takes.
-enum Next {
-    /// The recording to translate.
-    Recording(Arc<Recording>),
-    /// The limiter left the unsubmitted one queued; the thread waits.
-    Deferred,
-    /// Nothing was waiting.
-    Nothing,
-}
-
-/// Takes the next recording for a translating thread: a submitted one first
-/// ([`URGENT`], under [`READY`]'s lock; `urgent_len` is its lock-free count),
-/// then an unsubmitted one from [`READY`] unless the limiter defers it
-/// (`defer_speculative`: it stays at the front of `ready` and the thread
-/// waits). The submitted lists' priority does not depend on the switch: with
-/// the limiter off (`defer_speculative` false) this is the old choice,
-/// unchanged.
-fn take_next(
-    urgent: &mut VecDeque<Arc<Recording>>,
-    ready: &mut VecDeque<Arc<Recording>>,
-    urgent_len: &std::sync::atomic::AtomicUsize,
-    defer_speculative: bool,
-) -> Next {
-    if let Some(r) = urgent.pop_front() {
-        urgent_len.fetch_sub(1, Relaxed);
-        return Next::Recording(r);
-    }
-    match ready.pop_front() {
-        Some(r) if defer_speculative => {
-            ready.push_front(r);
-            Next::Deferred
-        }
-        Some(r) => Next::Recording(r),
-        None => Next::Nothing,
-    }
-}
-
-/// How long a translating thread the limiter left waiting looks again even
-/// if nothing wakes it.
-const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(2);
-
 std::thread_local! {
     /// This thread translates lists (one of [`start`]'s).
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True on the dedicated fast-core URGENT-only translator threads.
+    static FAST_URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Its number from 1 among them ([`lane`]); 0 on every other thread.
     static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -794,7 +709,24 @@ fn costs_line(frames: f64) -> String {
     ));
     out
 }
-static WORK: Condvar = Condvar::new();
+/// Wakeup for normal workers (which drain `URGENT` then `READY`).
+static READY_WORK: Condvar = Condvar::new();
+/// Dedicated wakeup for fast-core `URGENT`-only workers so `READY` pushes never
+/// waste wakeups on urgent-only threads and `URGENT` pushes always wake an idle
+/// fast-core thread immediately.
+static URGENT_WORK: Condvar = Condvar::new();
+/// Number of fast-core `URGENT`-only workers currently sleeping on `URGENT_WORK`.
+static URGENT_IDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wakes a fast-core urgent worker if one is idle; otherwise wakes both queues
+/// so any idle normal worker immediately helps drain `URGENT`.
+/// Call while holding `READY`.
+fn notify_urgent() {
+    URGENT_WORK.notify_one();
+    if URGENT_IDLE.load(Relaxed) == 0 {
+        READY_WORK.notify_one();
+    }
+}
 /// How long a translating thread waits for work before it lets go of what it
 /// holds and waits again.
 const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -820,15 +752,7 @@ pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
 /// Resets the per-second [`STATS`] and [`LATE`] counters when the verbose
 /// stats log line is skipped (release builds) so the overlay shows the last
 /// second rather than a cumulative lifetime total and frozen startup spike.
-/// The limiter's counters begin again too ([`admission_line`]), even when the
-/// line is not made.
 pub(crate) fn reset_line() {
-    for c in &DEFERRED {
-        c.swap(0, Relaxed);
-    }
-    for c in &KEPT_JOBS {
-        c.swap(0, Relaxed);
-    }
     if !wanted() || !on() {
         return;
     }
@@ -887,9 +811,12 @@ pub(crate) struct Recording {
     ahead: Mutex<Ahead>,
     /// Of the later part of a split recording: the recording it is part of
     /// ([`Recording::split`]); the records its targets were given at its
-    /// start (its state points into them).
+    /// start (its state points into them); and the exact title shadow at its
+    /// first chunk (for on-demand recursive splits with zero `victory-ahead`).
     parent: OnceLock<Weak<Recording>>,
     records: Mutex<Box<[u64]>>,
+    #[cfg(windows)]
+    start_shadow: OnceLock<Box<crate::draw::checkpoint::TitleShadow>>,
     /// Of a split recording: parts not translated to their end yet.
     segments_left: AtomicU32,
     /// Of a later part: the number its first piece has in the whole
@@ -1028,6 +955,8 @@ impl Recording {
             ahead: Mutex::default(),
             parent: OnceLock::new(),
             records: Mutex::default(),
+            #[cfg(windows)]
+            start_shadow: OnceLock::new(),
             segments_left: AtomicU32::new(0),
             base: AtomicU64::new(0),
             part: AtomicU32::new(0),
@@ -1035,6 +964,21 @@ impl Recording {
             has_external: AtomicBool::new(false),
             front_closed: AtomicBool::new(false),
         }
+    }
+
+    /// Whether this recording (or an ancestor it was split from) is in `targets`.
+    fn matches_any(self: &Arc<Self>, targets: &[Arc<Self>]) -> bool {
+        if targets.iter().any(|t| Arc::ptr_eq(self, t)) {
+            return true;
+        }
+        let mut cur = self.parent.get().and_then(Weak::upgrade);
+        while let Some(p) = cur {
+            if targets.iter().any(|t| Arc::ptr_eq(&p, t)) {
+                return true;
+            }
+            cur = p.parent.get().and_then(Weak::upgrade);
+        }
+        false
     }
 
     /// Claims exclusive R2 background-planning ownership of this recording's
@@ -1123,51 +1067,54 @@ impl Recording {
 
     /// With [`SPLIT_MIN`] or more pieces queued behind this thread after
     /// piece `seq` (`left` of them): a second thread takes those from about
-    /// the middle on, and what the title hands over from now on, into a
-    /// list of ours of its own begun where they begin (what the title set
-    /// there, followed from the words: [`Ahead::snaps`]). Its host lists
-    /// run after this one's ([`super::join_split`]). Once per recording.
+    /// the middle on into a list of ours of its own begun where they begin,
+    /// reconstructing `TitleShadow` on demand from `start_shadow`,
+    /// `inner.kept`, `current_chunk`, and `inner.chunks[..from]` (zero
+    /// `words.clone()` or `victory-ahead` threads on normal lists). Its host
+    /// lists run after this one's ([`super::join_split`]). Once per part.
     #[cfg(windows)]
-    fn split(self: &Arc<Self>, seq: u64, left: u64) {
+    fn split(self: &Arc<Self>, seq: u64, left: u64, current_chunk: &[u64]) {
         if self.abandoned.load(Acquire) {
             return;
-        }
-        {
-            let inner = held(&self.inner);
-            if inner.child.is_some() || inner.waiting_for_back {
-                return;
-            }
         }
         let part = self.part.load(Relaxed);
         if part + 1 >= split_parts() {
             return;
         }
-        // (Pieces are numbered in the whole recording, whose first part
-        // follows what the title set.) Only split once the title has finished
-        // recording into this list (`front_closed`) and recorded no `EXTERNAL`
-        // (e.g. DXR BLAS/TLAS build/copy) ops, which mutate global state and
-        // TLAS descriptors in strict recording order.
+        // Only split once the title has finished recording into this list
+        // (`front_closed`, stored after pushing the final `CLOSE` chunk) and
+        // recorded no `EXTERNAL` (e.g. DXR BLAS/TLAS build/copy) ops, which
+        // mutate global state and TLAS descriptors in strict recording order.
         let Some(root) = self.root() else { return };
         if !root.front_closed.load(Acquire) || root.has_external.load(Acquire) {
             return;
         }
-        let seq = seq + self.base.load(Relaxed);
-        let target = seq + 1 + split_keep(left, part, split_parts());
-        let snap = {
-            let ahead = held(&root.ahead);
-            ahead
-                .snaps
-                .iter()
-                .filter(|(s, _)| *s > seq + 1 && *s <= seq + left)
-                .min_by_key(|(s, _)| s.abs_diff(target))
-                .map(|(s, shadow)| (*s, shadow.clone()))
-        };
-        let Some((at, shadow)) = snap else {
-            SPLITS[3].fetch_add(1, Relaxed);
+        let from = split_keep(left, part, split_parts()) as usize;
+        if from == 0 {
             return;
+        }
+        let shadow = {
+            let inner = held(&self.inner);
+            if inner.child.is_some() || inner.waiting_for_back || from >= inner.chunks.len() {
+                return;
+            }
+            let mut shadow = self
+                .start_shadow
+                .get()
+                .map_or_else(crate::draw::checkpoint::TitleShadow::default, |s| (**s).clone());
+            for kept_chunk in &inner.kept {
+                follow_words(kept_chunk, &mut shadow);
+            }
+            follow_words(current_chunk, &mut shadow);
+            for kept_future in inner.chunks.iter().take(from) {
+                follow_words(kept_future, &mut shadow);
+            }
+            shadow
         };
+        let at = self.base.load(Relaxed) + seq + 1 + from as u64;
         let child = Arc::new(Recording::new(self.kind));
         let _ = child.parent.set(Arc::downgrade(self));
+        let _ = child.start_shadow.set(Box::new(shadow.clone()));
         child.base.store(at, Relaxed);
         child.part.store(part + 1, Relaxed);
         let back = back_list(self.kind);
@@ -1184,9 +1131,6 @@ impl Recording {
         self.segments_left.store(2, Release);
         let moved = {
             let mut inner = held(&self.inner);
-            let from = (at - seq - 1) as usize;
-            let seq = seq - self.base.load(Relaxed);
-            let _ = seq;
             let mut later = held(&child.inner);
             if inner.waiting_for_back || from >= inner.chunks.len() {
                 drop(later);
@@ -1212,10 +1156,11 @@ impl Recording {
             let _ready = held(&READY);
             held(&URGENT).push_back(child);
             URGENT_LEN.fetch_add(1, Relaxed);
+            notify_urgent();
         } else {
             held(&READY).push_back(child);
+            READY_WORK.notify_one();
         }
-        WORK.notify_one();
     }
 
     /// One part of a split recording is translated to its end: with both,
@@ -1265,16 +1210,57 @@ impl Recording {
     /// Translates what there is. Unsubmitted recordings yield between chunks
     /// when submitted `URGENT` recordings are waiting for a worker.
     fn run(self: &Arc<Self>) {
+        self.run_until(&|| false);
+    }
+
+    /// Translates chunks until done or `stop()` signals true between chunks
+    /// (in which case any remaining chunks are re-queued to the front of
+    /// `URGENT` or `READY` so a worker immediately picks them up).
+    fn run_until(self: &Arc<Self>, stop: &dyn Fn() -> bool) {
+        let mut ran_any = false;
         loop {
             let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
+                if ran_any && stop() && !inner.chunks.is_empty() {
+                    let is_urgent = urgent_on() && self.submitted_at.load(Relaxed) != 0;
+                    drop(inner);
+                    if is_urgent {
+                        let _ready = held(&READY);
+                        held(&URGENT).push_front(self.clone());
+                        URGENT_LEN.fetch_add(1, Relaxed);
+                        notify_urgent();
+                    } else {
+                        held(&READY).push_back(self.clone());
+                        READY_WORK.notify_one();
+                    }
+                    return;
+                }
                 if self.submitted_at.load(Relaxed) == 0
                     && URGENT_LEN.load(Relaxed) > 0
                     && !inner.chunks.is_empty()
                 {
                     drop(inner);
                     held(&READY).push_back(self.clone());
-                    WORK.notify_one();
+                    READY_WORK.notify_one();
+                    return;
+                }
+                // If a normal worker began translating a list before submission
+                // and a dedicated fast-core URGENT worker is currently idle,
+                // hand off remaining chunks so the blocking list finishes on a
+                // fast core.
+                if ran_any
+                    && !FAST_URGENT.get()
+                    && urgent_on()
+                    && self.submitted_at.load(Relaxed) != 0
+                    && URGENT_IDLE.load(Relaxed) > 0
+                    && URGENT_LEN.load(Relaxed) == 0
+                    && !inner.chunks.is_empty()
+                {
+                    drop(inner);
+                    let _ready = held(&READY);
+                    held(&URGENT).push_front(self.clone());
+                    URGENT_LEN.fetch_add(1, Relaxed);
+                    notify_urgent();
                     return;
                 }
                 // Pieces queued behind the one taken now.
@@ -1304,13 +1290,14 @@ impl Recording {
                 }
                 (chunk, inner.back as This, seq, left)
             };
+            ran_any = true;
             #[cfg(windows)]
             if seq > 0 && crate::live::THIN_SPLIT_CHECK.get() && self.parent.get().is_none() {
                 self.check(seq, back);
             }
             #[cfg(windows)]
             if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
-                self.split(seq, left);
+                self.split(seq, left, &chunk);
             }
             let began = std::time::Instant::now();
             if self.began.load(Relaxed) == 0 {
@@ -1499,37 +1486,28 @@ fn start() {
             TRANSLATOR.set(true);
             LANE.set(i + 1);
             loop {
-                // Submitted ones first ([`take_next`]), under [`READY`]'s
-                // lock; the limiter may leave the unsubmitted ones queued.
-                let recording = loop {
+                let recording = {
                     let mut ready = held(&READY);
-                    let defer_speculative = speculative_admission();
-                    let next = {
-                        let mut urgent = held(&URGENT);
-                        take_next(&mut urgent, &mut ready, &URGENT_LEN, defer_speculative)
-                    };
-                    match next {
-                        Next::Recording(r) => break r,
-                        Next::Deferred => {
-                            // A submitted list or a refresh batch waits: this
-                            // thread waits with it instead of starting
-                            // speculative translation. [`wake_translators`]
-                            // wakes it when the batch ends, a submitted list
-                            // is queued, or after [`LOOK_AGAIN`] anyway.
-                            deferred(DEFER_LIST, 0);
-                            HELD.fetch_add(1, AcqRel);
-                            let _ = WORK.wait_timeout(ready, LOOK_AGAIN).unwrap_or_else(|e| e.into_inner());
-                            HELD.fetch_sub(1, AcqRel);
+                    loop {
+                        // Submitted ones first ([`URGENT`], under the same lock).
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            URGENT_LEN.fetch_sub(1, Relaxed);
+                            break r;
                         }
-                        Next::Nothing => {
-                            let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
-                            // Nothing to do for a while: the copies this
-                            // thread holds (`crate::shadow::let_go_held`)
-                            // must not keep windows from going.
-                            if waited.timed_out() {
-                                drop(r);
-                                crate::shadow::let_go_held();
-                                crate::host::flush_retired_local();
+                        match ready.pop_front() {
+                            Some(r) => break r,
+                            None => {
+                                let (r, waited) = READY_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                ready = r;
+                                // Nothing to do for a while: the copies this
+                                // thread holds (`crate::shadow::let_go_held`)
+                                // must not keep windows from going.
+                                if waited.timed_out() {
+                                    drop(ready);
+                                    crate::shadow::let_go_held();
+                                    crate::host::flush_retired_local();
+                                    ready = held(&READY);
+                                }
                             }
                         }
                     }
@@ -1545,7 +1523,50 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    // On dual-CCD systems where normal translators are capped to non-fast cores
+    // (`VICTORY_LIST_OTHER=1`), spawn 2 dedicated fast-core URGENT-only workers
+    // so submitted blocking lists never stall waiting for busy CCD1 workers.
+    let urgent_fast = if crate::cores::list_other_cpus().is_some() { 2 } else { 0 };
+    for u in 0..urgent_fast {
+        let lane_idx = threads + u + 1;
+        let worker = move || {
+            crate::cores::keep_helper_on_fast_cores("urgent list translator");
+            crate::queue::no_drain_here();
+            TRANSLATOR.set(true);
+            FAST_URGENT.set(true);
+            LANE.set(lane_idx);
+            loop {
+                let recording = {
+                    let mut ready = held(&READY);
+                    loop {
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            URGENT_LEN.fetch_sub(1, Relaxed);
+                            break r;
+                        }
+                        URGENT_IDLE.fetch_add(1, Relaxed);
+                        let (r, waited) = URGENT_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                        URGENT_IDLE.fetch_sub(1, Relaxed);
+                        ready = r;
+                        if waited.timed_out() {
+                            drop(ready);
+                            crate::shadow::let_go_held();
+                            crate::host::flush_retired_local();
+                            ready = held(&READY);
+                        }
+                    }
+                };
+                recording.picked();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                    crate::host::fail(format_args!("an urgent thread that translates lists panicked"));
+                }
+                crate::host::flush_retired_local();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-urgent-{u}")).spawn(worker) {
+            tracing::warn!(error = %e, "an urgent fast-core list translator could not start");
+        }
+    }
+    tracing::info!(threads, urgent_fast, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1675,30 +1696,6 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
-/// The speculative-admission limiter's line, for the frame log: the deferrals
-/// by category per frame, in the order the limiter defers them ([`DEFER_LIST`]
-/// translation jobs left queued, [`DEFER_DESCRIPTORS`] record batches kept
-/// off their helpers, [`DEFER_WIDE_PLAN`] plans left to the submission), and
-/// the jobs kept off a pool. `None` when nothing was deferred since the last
-/// line: the off arm and an idle limiter print nothing.
-pub(crate) fn admission_line(frames: f64) -> Option<String> {
-    let d: [u64; 3] = DEFERRED.each_ref().map(|c| c.swap(0, Relaxed));
-    let jobs: [u64; 2] = KEPT_JOBS.each_ref().map(|c| c.swap(0, Relaxed));
-    d.iter().any(|&n| n > 0).then(|| {
-        format!(
-            "speculative admission per frame (VICTORY_SPECULATIVE_ADMISSION, on by default; 0: today's admission): \
-             while a submitted list or a refresh batch was waiting, {:.1} translation jobs stayed queued (a thread waited instead), \
-             {:.1} descriptor record batches were kept off their helpers ({:.0} jobs run by the asking thread), \
-             {:.1} wide plans were left to the submission ({:.0} jobs folded there)",
-            d[DEFER_LIST] as f64 / frames,
-            d[DEFER_DESCRIPTORS] as f64 / frames,
-            jobs[0] as f64 / frames,
-            d[DEFER_WIDE_PLAN] as f64 / frames,
-            jobs[1] as f64 / frames,
-        )
-    })
-}
-
 #[inline]
 fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -1720,7 +1717,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
-    front.hand_over();
+    front.hand_over(false);
     let mut recording = front.recording.clone()?;
     // Follow any split chain until we own the tail part with no active
     // translator (`!scheduled && child.is_none()`).
@@ -2116,7 +2113,7 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
     let (mut i, mut calls, mut closed, mut work, mut work_ns) = (0, 0, false, 0, 0u64);
     let mut skip = left();
-    let measure = TRANSLATOR.get();
+    let measure = TRANSLATOR.get() && timing_phases();
     #[cfg(windows)]
     let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
@@ -2532,7 +2529,7 @@ mod tests {
         let mut f = Front::default();
         f.recording = Some(first.clone());
         f.put(Plain::TOPOLOGY as u64, &[4]);
-        f.hand_over();
+        f.hand_over(false);
         assert!(held(&first.inner).chunks.is_empty());
         assert!(held(&second.inner).chunks.is_empty());
         assert_eq!(held(&third.inner).chunks.len(), 1);
@@ -2599,81 +2596,5 @@ mod tests {
         assert_eq!(split_keep(10, 0, 8), 4);
         assert_eq!(split_keep(6, 0, 8), 3);
         assert_eq!(split_keep(4, 0, 8), 2);
-    }
-
-    /// The limiter's switch: unset is on (the new default), `0` is the off
-    /// arm (today's admission), and any other value keeps the old meaning of
-    /// a switch (only `0` is off).
-    #[test]
-    fn speculative_admission_switch_arms() {
-        assert!(admission_enabled(None));
-        assert!(admission_enabled(Some("1")));
-        assert!(!admission_enabled(Some("0")));
-        for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
-            assert!(admission_enabled(Some(value)), "{value:?}");
-        }
-    }
-
-    /// Both arms of the limiter: with the switch off nothing is ever
-    /// deferred, so admission is the old one; with it on, work is deferred
-    /// only while a submitted list or a refresh batch waits.
-    #[test]
-    fn the_limiter_defers_only_while_something_waits() {
-        // Off arm: today's admission, whether or not anything waits.
-        for (submitted, refresh) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(!limiter_engaged(false, submitted, refresh), "off, {submitted} {refresh}");
-        }
-        // On arm: a submitted list or a refresh batch waiting defers the
-        // speculative work; with neither, the old admission stands.
-        assert!(limiter_engaged(true, true, false));
-        assert!(limiter_engaged(true, false, true));
-        assert!(limiter_engaged(true, true, true));
-        assert!(!limiter_engaged(true, false, false));
-    }
-
-    /// The submitted lists keep their priority under the limiter: a recording
-    /// the title submitted is taken first, even when a speculative one is
-    /// waiting and would otherwise be deferred; only the unsubmitted ones are
-    /// left queued (and stay in order).
-    #[test]
-    fn the_limiter_keeps_the_submitted_lists_first() {
-        let recording = |submitted: bool| {
-            let r = Arc::new(Recording::new(0));
-            if submitted {
-                r.submitted_at.store(micros_now(), Relaxed);
-            }
-            r
-        };
-        let urgent = recording(true);
-        let ready = recording(false);
-        // Submitted priority, both arms: URGENT before READY.
-        for defer in [false, true] {
-            let mut q_urgent = VecDeque::from([urgent.clone()]);
-            let mut q_ready = VecDeque::from([ready.clone()]);
-            let len = std::sync::atomic::AtomicUsize::new(1);
-            match take_next(&mut q_urgent, &mut q_ready, &len, defer) {
-                Next::Recording(r) => assert!(Arc::ptr_eq(&r, &urgent)),
-                _ => panic!("a submitted list was not taken first (defer {defer})"),
-            }
-            assert_eq!(q_urgent.len(), 0);
-            assert_eq!(len.load(Relaxed), 0);
-            assert_eq!(q_ready.len(), 1, "the speculative one is not touched yet");
-        }
-        // Only a speculative one, limiter on: it stays queued, in order.
-        let second = recording(false);
-        let mut q_urgent = VecDeque::new();
-        let mut q_ready = VecDeque::from([ready.clone(), second.clone()]);
-        let len = std::sync::atomic::AtomicUsize::new(0);
-        assert!(matches!(take_next(&mut q_urgent, &mut q_ready, &len, true), Next::Deferred));
-        assert_eq!(q_ready.len(), 2);
-        assert!(Arc::ptr_eq(&q_ready[0], &ready), "the deferred one keeps its place");
-        // Limiter off (or nothing waiting): the same queue is taken as before.
-        match take_next(&mut q_urgent, &mut q_ready, &len, false) {
-            Next::Recording(r) => assert!(Arc::ptr_eq(&r, &ready)),
-            _ => panic!("the off arm must take the speculative recording"),
-        }
-        // Nothing waiting at all.
-        q_ready.clear();
-        assert!(matches!(take_next(&mut q_urgent, &mut q_ready, &len, true), Next::Nothing));
     }
 }

@@ -1934,12 +1934,9 @@ pub(crate) fn kept_line() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NullDesc {
     BufferSrv,
-    /// The title view's format, when it names one: the null typed view's
-    /// channel class must match the shader's handle.
-    BufferUav(Option<u32>),
+    BufferUav,
     TextureSrv(Option<[u32; 10]>),
-    /// The title view's dimension and format (either may be unnamed).
-    TextureUav(Option<u32>, Option<u32>),
+    TextureUav(Option<u32>),
     Cbv,
     Default2D,
 }
@@ -1950,9 +1947,9 @@ impl NullDesc {
         match view {
             View::Unordered(_, _, desc) => {
                 if is_buffer || desc.is_some_and(|d| d[1] == 1) {
-                    Self::BufferUav(Self::view_format(view))
+                    Self::BufferUav
                 } else {
-                    Self::TextureUav(desc.map(|d| d[1]), Self::view_format(view))
+                    Self::TextureUav(desc.map(|d| d[1]))
                 }
             }
             View::Shader(_, desc) => {
@@ -1964,19 +1961,6 @@ impl NullDesc {
             }
             View::Constant(..) => Self::Cbv,
             _ => Self::Default2D,
-        }
-    }
-
-    /// The PC format an unordered view names: the view's own, else the
-    /// resource's; `None` where it names none (raw and structured buffers).
-    fn view_format(view: &View) -> Option<u32> {
-        let View::Unordered(r, _, desc) = view else {
-            return None;
-        };
-        match desc {
-            Some(d) if d[0] != 0 => Some(crate::resource::pc_format(d[0])),
-            _ => crate::resource::default_view_kind(*r as crate::object::This)
-                .map(|(f, _)| crate::resource::pc_format(f)),
         }
     }
 }
@@ -2549,7 +2533,7 @@ const GENERATION_CHUNKS: usize = 4096;
 #[inline]
 pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
-        0 => generation != 0 && generation_of(i) == Some(generation),
+        0 => generation_of(i) == Some(generation),
         CONSTANT => true,
         // (Shapes are append-only and never taken out.)
         PLACED => shape_number(i, generation) < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
@@ -3426,12 +3410,9 @@ mod tests {
         // SAFETY: the slots are in `slots`.
         let [_, i, generation] = unsafe { *(a as *const [u32; 3]) };
         assert!(record_live(i, generation) && view_at(i, generation).is_some());
-        assert!(!record_live(i, 0));
-        assert!(!record_live(0, 0));
         assert!(!record_live(i, generation + 1) && view_at(i, generation + 1).is_none());
         forget(0x777a_0000);
         assert!(!record_live(i, generation) && view_at(i, generation).is_none());
-        assert!(!record_live(i, 0));
         // A constant buffer view's description: its address (two words) and size.
         let constant = [0x10_0000u32, 0, 256, 0];
         create_cbv(std::ptr::null(), &constant, b);

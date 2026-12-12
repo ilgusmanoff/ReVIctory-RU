@@ -33,16 +33,8 @@
 //!   `VICTORY_PIPELINE_KEEP_ONCE_MS`), so a one-time draw the lasting list
 //!   does not know can only be lost once. Off by default: a driver's compile
 //!   can take many seconds and the wait holds the title's thread.
-//!
-//! A pipeline the title creates while it loads its world and then releases is
-//! made again at the draw that recreates it, a hitch `VICTORY_KEEP_WORLD_LOAD=1`
-//! avoids: while no world frame has been presented (no frame of 500 host
-//! draws, the line `VICTORY_CAPTURE_WORLD` uses), the first 256 graphics
-//! pipelines created are queued at once and their `Pending` kept past the
-//! title's release ([`world_load`]), so a draw that recreates one finds its
-//! host pipeline made. Off by default, as before.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -66,12 +58,6 @@ pub(crate) struct Pending {
     /// `warm-bad.txt`, `slow-pipelines.txt`, and logging).
     key: String,
     used: AtomicBool,
-    /// Created while the title loaded its world and kept resident
-    /// (`VICTORY_KEEP_WORLD_LOAD=1`, [`keeps_world_load`]): queued at its
-    /// creation and not released unasked, and its `Pending` is held in
-    /// [`WORLD_LOAD_KEPT`] so the title's first draw with it finds the host
-    /// pipeline made instead of making it again.
-    world: AtomicBool,
     /// The frame a draw or dispatch first asked for it ([`ready`]); `u64::MAX`
     /// before that. The lasting wait past the frame's budget is given only in
     /// that frame ([`wait_lasting`]): a program the title runs every frame asks
@@ -98,13 +84,6 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
-    /// What the host driver compiles for it, one key per shader
-    /// ([`Queue::pop`]): its shared container ([`super::shader`]; a masked
-    /// pixel shader is a container of its own, [`Shader::masked`]).
-    fn shader_keys(&self) -> impl Iterator<Item = usize> + '_ {
-        self.shaders.iter().map(|s| Arc::as_ptr(s) as usize)
-    }
-
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         Self::new_with_replace(
             shaders,
@@ -140,7 +119,10 @@ impl Pending {
             let _ = made.set(None);
         }
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            // Mesh shaders always have empty vertex `inputs` even for heavy
+            // world-geometry passes, so never classify mesh PSOs as screen passes.
+            screen: !shaders.iter().any(|s| s.stage == "mesh")
+                && graphics.as_ref().is_some_and(|g| g.screen_pass()),
             record_used,
             shaders,
             graphics,
@@ -150,7 +132,6 @@ impl Pending {
             title_key,
             key,
             used: AtomicBool::new(false),
-            world: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
         }
@@ -276,13 +257,7 @@ impl Pending {
             };
             let backed_on_disk = super::library::take_last_backed();
             if made.is_some()
-                && should_release_unasked(
-                    self.world.load(Ordering::Relaxed),
-                    self.computes(),
-                    self.screen,
-                    release_unasked_on(),
-                    backed_on_disk,
-                )
+                && should_release_unasked(self.computes(), self.screen, release_unasked_on(), backed_on_disk)
             {
                 let (released, freed_slow) = {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,14 +318,8 @@ fn release_unasked_on() -> bool {
     })
 }
 
-fn should_release_unasked(
-    world: bool,
-    computes: bool,
-    screen: bool,
-    release_on: bool,
-    backed_on_disk: bool,
-) -> bool {
-    release_on && backed_on_disk && !world && !computes && !screen
+fn should_release_unasked(computes: bool, screen: bool, release_on: bool, backed_on_disk: bool) -> bool {
+    release_on && backed_on_disk && !computes && !screen
 }
 
 /// Under `QUEUE.lock()`, decides whether `p` is still unasked and, if so,
@@ -579,8 +548,6 @@ fn lost(slot: usize) {
     let Some((p, screens_only)) = job else {
         return;
     };
-    // Its shaders are not being compiled any more.
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
@@ -768,7 +735,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Fast path: already resident (zero locks; one relaxed load once `used` is set).
     if let Some(made) = p.made.get() {
         if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) && p.record_used {
-            super::library::note_used(&p.title_key, &p.key);
+            super::library::note_used(&p.title_key);
         }
         return made.as_ref();
     }
@@ -828,105 +795,6 @@ pub(crate) fn early(p: &Arc<Pending>) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
-}
-
-/// The most pipelines the world's load marks to keep: one run's world made
-/// 139 at its first draws within a second, so this covers the burst while
-/// bounding what an 8-12 GB card or a 16-32 GiB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
-
-/// Creations the world's load has marked ([`keeps_world_load`]).
-static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
-
-/// The pipelines marked to keep, by their replacement-aware [`Pending::key`].
-/// A kept `Pending` is never dropped, so its host pipeline is still there when
-/// the title creates the same pipeline again for its first draw.
-static WORLD_LOAD_KEPT: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
-
-/// The cap was reached once (logged once, [`world_load`]).
-static WORLD_LOAD_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-
-/// Whether `VICTORY_KEEP_WORLD_LOAD` is on: `1`, `true`, `yes` or `on`,
-/// any case (`0`, `false`, `no`, `off`, unset or anything else: off).
-fn parse_keep_world_load(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
-fn keep_world_load() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_keep_world_load(std::env::var("VICTORY_KEEP_WORLD_LOAD").ok().as_deref());
-        if on {
-            let cap = WORLD_LOAD_MAX;
-            let world_frame_draws = crate::queue::WORLD_FRAME_DRAWS;
-            tracing::info!(
-                cap,
-                world_frame_draws,
-                "pipelines: keeping the ones the title creates while it loads its world (VICTORY_KEEP_WORLD_LOAD=1); the window closes at the first presented frame of {world_frame_draws} host draws, at most {cap} are kept, and none once Windows commit headroom is low"
-            );
-        }
-        on
-    })
-}
-
-/// Whether a pipeline the title has just created is one the world's load
-/// keeps: the switch is on, it is a graphics pipeline that can be made (has
-/// shaders and was not left out; compute pipelines are kept for their draws
-/// anyway), no world frame has been presented yet, the cap has room, and
-/// Windows commit headroom is not low ([`crate::commit::low`]).
-fn keeps_world_load(
-    switch_on: bool,
-    graphics: bool,
-    makeable: bool,
-    world_drawn: bool,
-    marked: u64,
-    commit_low: bool,
-) -> bool {
-    switch_on && graphics && makeable && !world_drawn && marked < WORLD_LOAD_MAX && !commit_low
-}
-
-/// At the title's creation of a pipeline: the world-load pipeline already
-/// kept under this key, so the title's next (first) draw with it finds the
-/// host pipeline made; else `host` itself, marked and queued to be made now
-/// when the title is still loading its world and [`keeps_world_load`] says so.
-///
-/// The title creates tens of thousands of pipelines while it loads and
-/// releases most before a draw asks for them (the object's `Release` drops
-/// the last `Arc<Pending>` and with it a made host pipeline). One kept here
-/// outlives that release, so the first draw does not compile it again.
-pub(crate) fn world_load(host: Arc<Pending>) -> Arc<Pending> {
-    if !keep_world_load() {
-        return host;
-    }
-    let mut kept = WORLD_LOAD_KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = kept.as_ref().and_then(|map| map.get(&host.key)) {
-        return existing.clone();
-    }
-    let graphics = !host.computes();
-    let makeable = !host.shaders.is_empty() && host.made.get().is_none();
-    let world_drawn = crate::queue::world_drawn();
-    let commit_low = crate::commit::low();
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if !keeps_world_load(true, graphics, makeable, world_drawn, marked, commit_low) {
-        if graphics && !world_drawn && !commit_low && marked >= WORLD_LOAD_MAX
-            && !WORLD_LOAD_FULL_LOGGED.swap(true, Ordering::Relaxed)
-        {
-            tracing::info!(
-                cap = WORLD_LOAD_MAX,
-                "VICTORY_KEEP_WORLD_LOAD: cap reached, pipelines created later in the world's load are not kept"
-            );
-        }
-        return host;
-    }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
-    host.world.store(true, Ordering::Relaxed);
-    kept.get_or_insert_with(HashMap::new).insert(host.key.clone(), host.clone());
-    drop(kept);
-    start(&host, EARLY);
-    host
 }
 
 impl Pending {
@@ -1117,7 +985,9 @@ fn wait(p: &Pending, frame: u64) {
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
-    } else if waited >= Duration::from_millis(50) {
+    } else if waited >= Duration::from_millis(50)
+        || (crate::host::panel::log_hitches_on() && waited >= Duration::from_millis(15))
+    {
         tracing::info!(
             ms = waited.as_millis() as u64,
             kind = p.stall_kind(),
@@ -1319,13 +1189,6 @@ fn slow_limit() -> usize {
     })
 }
 
-/// How far into the early list [`Queue::pop_early`] looks for a pipeline
-/// whose new shaders no other worker is compiling: the title creates more
-/// than 64 variants of a material one after another (larpcity/larp's model
-/// of the queue over a world load's 22,882 pipelines left 441 such starts
-/// at 64, 4 at 256).
-const EARLY_SCAN: usize = 256;
-
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -1336,12 +1199,6 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
-    /// Every shader a taken pipeline had ([`Pending::shader_keys`]): the first
-    /// pipeline with one has the driver compile it.
-    started: BTreeSet<usize>,
-    /// Of those, the ones whose first pipeline is still being made, and by
-    /// which worker: until that worker takes its next ([`Queue::done`]).
-    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1352,20 +1209,17 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
-            started: BTreeSet::new(),
-            compiling: Vec::new(),
         }
-    }
-
-    /// Worker `worker` made what it took last (or is gone).
-    fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let is_slow = priority != REQUESTED
+            && !super::library::has_loaded_blob()
+            && slow_limit() != usize::MAX
+            && super::library::slow(&p.key);
+        self.push_as(p, priority, is_slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -1404,65 +1258,40 @@ impl Queue {
         list.push_front(p.clone());
     }
 
-    /// The next pipeline for worker `worker` to make, marked as being made.
-    fn pop(&mut self, worker: usize, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
+    #[cfg(test)]
+    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_with_kind(screens_only, slow_limit).map(|(p, _)| p)
+    }
+
+    /// Pops the next queued pipeline and reports whether it sits on the
+    /// critical frame path (`screen` or `requested` at bind/draw time).
+    fn pop_with_kind(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
+        let mut urgent = false;
         let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| self.pop_early());
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+        if p.is_some() {
+            urgent = true;
+        } else if !screens_only {
+            if let Some(req) = self.requested.pop_front() {
+                p = Some(req);
+                urgent = true;
+            } else {
+                p = unclaimed(&mut self.early);
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
                 }
             }
         }
         let p = p?;
-        for key in p.shader_keys() {
-            if self.started.insert(key) {
-                self.compiling.push((worker, key));
-            }
-        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
-    }
-
-    /// The first early pipeline none of whose shaders another worker is
-    /// compiling for the first time, within [`EARLY_SCAN`] of the front;
-    /// else the front one. The host driver compiles a new shader at the first
-    /// pipeline it comes with and reuses it for every later one, whatever the
-    /// partner or state, and the title creates a material's variants one
-    /// after another: taken in order, several workers started pipelines
-    /// sharing a shader still being compiled, and the driver compiled it
-    /// once per worker (larpcity/larp, NVIDIA with a cold cache, 12 workers,
-    /// a world load's 22,882 pipelines: 5,943 such starts and 8,354 s of
-    /// processor time; 7 and 7,164 s, -14 %, with this). Only the order
-    /// changes, never what is made; pipelines draws asked for are not passed
-    /// over.
-    fn pop_early(&mut self) -> Option<Arc<Pending>> {
-        // An entry promoted (and claimed) since it was queued is dropped.
-        while self.early.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != EARLY) {
-            self.early.pop_front();
-        }
-        let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            self.early
-                .iter()
-                .take(EARLY_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == EARLY
-                        && !p.shader_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        self.early.remove(at)
+        Some((p, urgent))
     }
 }
 
@@ -1485,7 +1314,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) && p.record_used {
-            super::library::note_used(&p.title_key, &p.key);
+            super::library::note_used(&p.title_key);
         }
         if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
@@ -1509,7 +1338,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         first_use
     };
     if first_use && p.record_used {
-        super::library::note_used(&p.title_key, &p.key);
+        super::library::note_used(&p.title_key);
     }
 }
 
@@ -1526,7 +1355,7 @@ fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: 
     if has_loaded_blob { usize::MAX } else { base_limit }
 }
 
-fn next(worker: usize, screens_only: bool) -> Arc<Pending> {
+fn next_with_kind(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let limit = effective_slow_limit(
@@ -1534,8 +1363,8 @@ fn next(worker: usize, screens_only: bool) -> Arc<Pending> {
             victory_shader::emit::nvidia_mode(),
             super::library::has_loaded_blob(),
         );
-        if let Some(p) = queue.pop(worker, screens_only, limit) {
-            return p;
+        if let Some(item) = queue.pop_with_kind(screens_only, limit) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1646,14 +1475,49 @@ fn spawn_worker(screens_only: bool) -> bool {
             // (Upstream `e168b47` raises the workers to normal while the title
             // is held at its menu; we have no such hold signal, so no raise.)
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // During boot/loading (before 3D world rendering begins), run at
+            // `THREAD_PRIORITY_BELOW_NORMAL` so cached PSO preloads finish
+            // before gameplay rather than spilling `LoadPipeline` spikes into
+            // `spawn_idle`/`cruise_out`; drop to `THREAD_PRIORITY_LOWEST` once
+            // gameplay draws start.
+            let mut is_lowest = false;
+            let mut boosted = false;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             loop {
-                let p = next(slot, screens_only);
+                let was_lowest = is_lowest;
+                if lowest && !is_lowest && crate::draw::drawn() >= 50_000 {
+                    is_lowest = true;
+                }
+                if boosted || (is_lowest && !was_lowest) {
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let base = if is_lowest {
+                            THREAD_PRIORITY_LOWEST
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), base);
+                    }
+                    boosted = false;
+                }
+                let (p, urgent) = next_with_kind(screens_only);
+                if urgent {
+                    // Temporarily restore normal priority for bind-critical
+                    // `SCREEN` / `REQUESTED` compiles (including cached
+                    // `LoadPipeline`) so low-priority background work never
+                    // starves them into a frame stall.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    }
+                    boosted = true;
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
@@ -1900,11 +1764,11 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &earlier));
-        assert!(queue.pop(0, false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1).is_none());
     }
 
     #[test]
@@ -1918,54 +1782,16 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &long));
-        assert!(queue.pop(0, false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        assert!(queue.pop(false, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(0, false, 1).is_none());
+        assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &longer));
-        assert!(queue.pop(0, false, 1).is_none());
-    }
-
-    /// A worker passes over an early pipeline whose new shader another worker
-    /// is compiling first, and comes back to it once that one is compiled; a
-    /// pipeline a draw asked for is not passed over; with nothing else to take,
-    /// the front one is made anyway.
-    #[test]
-    fn early_pipelines_pass_over_a_shader_another_worker_compiles_first() {
-        let shader = |stage, name: &str| super::super::shader(stage, format!("make.rs queue test {name}").as_bytes());
-        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("vertex", n));
-        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
-        let of = |v: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![v.clone(), p.clone()], None));
-        let took = |queue: &mut Queue, worker: usize| queue.pop(worker, false, usize::MAX).expect("a pipeline queued");
-        let mut queue = Queue::new();
-        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
-        for p in [&a1, &a2, &b1, &c1] {
-            assert_eq!(queue.push_as(p, EARLY, false), Some(true));
-        }
-        assert!(Arc::ptr_eq(&took(&mut queue, 0), &a1));
-        // m1 is being compiled by worker 0: a2 waits rather than compile it twice.
-        assert!(Arc::ptr_eq(&took(&mut queue, 1), &b1));
-        // One a draw asked for goes first all the same.
-        let asked = of(&m1, &pe);
-        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
-        assert!(Arc::ptr_eq(&took(&mut queue, 2), &asked));
-        // Worker 0 made a1, so m1 is compiled: a2 is next, in order again.
-        assert!(Arc::ptr_eq(&took(&mut queue, 0), &a2));
-        assert!(Arc::ptr_eq(&took(&mut queue, 1), &c1));
-        // With nothing to pass to, the front one is made anyway.
-        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
-        assert_eq!(queue.push_as(&e1, EARLY, false), Some(true));
-        assert_eq!(queue.push_as(&e2, EARLY, false), Some(true));
-        assert!(Arc::ptr_eq(&took(&mut queue, 0), &e1));
-        assert!(Arc::ptr_eq(&took(&mut queue, 1), &e2));
-        assert!(queue.pop(2, false, usize::MAX).is_none());
-        // A worker that is gone compiles nothing any more.
-        queue.done(0);
-        assert!(queue.compiling.iter().all(|&(w, _)| w != 0));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
+        assert!(queue.pop(false, 1).is_none());
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -1981,9 +1807,9 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(0, true, 1).unwrap(), &screen));
-        assert!(queue.pop(0, true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(0, false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
 
     #[test]
@@ -2053,57 +1879,17 @@ mod tests {
     }
 
     #[test]
-    fn unasked_release_policy_keeps_compute_screen_world_and_unbacked_pipelines() {
+    fn unasked_release_policy_keeps_compute_screen_and_unbacked_pipelines() {
         // Pre-warmed non-screen graphics PSO backed on disk: eligible for release.
-        assert!(should_release_unasked(false, false, false, true, true));
+        assert!(should_release_unasked(false, false, true, true));
         // Compute pipelines stay resident.
-        assert!(!should_release_unasked(false, true, false, true, true));
+        assert!(!should_release_unasked(true, false, true, true));
         // Screen-pass graphics pipelines stay resident.
-        assert!(!should_release_unasked(false, false, true, true, true));
-        // Pipelines kept for the world's load stay resident.
-        assert!(!should_release_unasked(true, false, false, true, true));
+        assert!(!should_release_unasked(false, true, true, true));
         // Disabled switch keeps everything resident.
-        assert!(!should_release_unasked(false, false, false, false, true));
+        assert!(!should_release_unasked(false, false, false, true));
         // Unbacked compile (cache disabled or StorePipeline failed) stays resident.
-        assert!(!should_release_unasked(false, false, false, true, false));
-    }
-
-    /// The switch takes only the documented on words, any case; unset and
-    /// anything else keep today's behaviour (tested as a pure parse: no
-    /// environment is touched).
-    #[test]
-    fn keep_world_load_is_on_only_for_one_true_yes_on() {
-        for on in ["1", "true", "TRUE", " yes ", "on", "On"] {
-            assert!(parse_keep_world_load(Some(on)), "{on:?}");
-        }
-        for off in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("off"), Some("junk"), Some("2")] {
-            assert!(!parse_keep_world_load(off), "{off:?}");
-        }
-    }
-
-    /// Would the world's load keep this pipeline? Only a graphics pipeline
-    /// that can be made, created before the first world frame, under the cap
-    /// and above the commit floor; the switch is off by default.
-    #[test]
-    fn world_load_keeps_graphics_before_the_first_world_frame_under_the_cap() {
-        // (switch, graphics, makeable, world_drawn, marked, commit_low, kept)
-        let cases = [
-            (false, true, true, false, 0, false, false), // off by default
-            (true, true, true, false, 0, false, true),   // the world's load, room
-            (true, true, true, false, WORLD_LOAD_MAX - 1, false, true),
-            (true, false, true, false, 0, false, false), // compute: kept anyway
-            (true, true, false, false, 0, false, false), // left out or no shaders
-            (true, true, true, true, 0, false, false),   // the world is drawing
-            (true, true, true, false, WORLD_LOAD_MAX, false, false), // cap
-            (true, true, true, false, 0, true, false),   // commit headroom low
-        ];
-        for (switch, graphics, makeable, world_drawn, marked, commit_low, kept) in cases {
-            assert_eq!(
-                keeps_world_load(switch, graphics, makeable, world_drawn, marked, commit_low),
-                kept,
-                "switch={switch} graphics={graphics} makeable={makeable} world_drawn={world_drawn} marked={marked} commit_low={commit_low}"
-            );
-        }
+        assert!(!should_release_unasked(false, false, true, false));
     }
 
     #[test]
@@ -2111,7 +1897,7 @@ mod tests {
         let p = Arc::new(Pending::new(Vec::new(), None));
         let mut queue = Queue::new();
         assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
-        let popped = queue.pop(0, false, 1).unwrap();
+        let popped = queue.pop(false, 1).unwrap();
         assert!(Arc::ptr_eq(&popped, &p));
         assert_eq!(queue.slow_now, 1);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
@@ -2125,7 +1911,7 @@ mod tests {
         // A later draw marks it used and re-queues it as REQUESTED cleanly.
         assert!(!p.used.swap(true, Ordering::AcqRel));
         assert_eq!(queue.push(&p, REQUESTED), Some(true));
-        let popped = queue.pop(0, false, 1).unwrap();
+        let popped = queue.pop(false, 1).unwrap();
         assert!(Arc::ptr_eq(&popped, &p));
         // Now that `used` is true, `try_release_unasked` refuses to drop it.
         assert_eq!(try_release_unasked(&p, &mut queue), (false, false));
@@ -2242,12 +2028,12 @@ mod tests {
         assert_eq!(queue.push(&first, REQUESTED), Some(true));
         assert_eq!(queue.push(&lasting, REQUESTED), Some(true));
         queue.bump(&lasting);
-        assert!(Arc::ptr_eq(&queue.pop(0, false, usize::MAX).unwrap(), &lasting));
-        assert!(Arc::ptr_eq(&queue.pop(0, false, usize::MAX).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &lasting));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &first));
         assert_eq!(queue.push(&taken, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(0, false, usize::MAX).unwrap(), &taken));
+        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &taken));
         queue.bump(&taken);
-        assert!(queue.pop(0, false, usize::MAX).is_none());
+        assert!(queue.pop(false, usize::MAX).is_none());
     }
 
     #[test]

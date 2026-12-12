@@ -271,7 +271,6 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    victory_core::stage::reached(victory_core::stage::Stage::PeMapped);
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -822,13 +821,6 @@ pub fn run(
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
     victory_loader::write_dumps_to(temp.with_file_name("dumps"));
     victory_loader::watch_for_hangs(victory_hle::frames_begun);
-    // On a freeze (VICTORY_FREEZE, default 15 s without a present): one report
-    // naming what still runs, what each queue waits on and the last D3D12 call.
-    victory_loader::freeze::watch_for_freezes(
-        victory_gpu::frames_presented,
-        victory_gpu::freeze_snapshot,
-        temp.clone(),
-    );
     // What ends the process when nothing can be allocated (the commit limit
     // reached), a stack overflow, or the console closed: to both logs.
     victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
@@ -853,9 +845,6 @@ pub fn run(
     // ABI (`victory_on_title_mapped`) are told where it is now, before its code
     // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
     crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
-    // The HLE runtime is up (its modules, the loader's thread calls, every
-    // import bound, the hooks placed): the title's own code is next.
-    victory_core::stage::reached(victory_core::stage::Stage::HleUp);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     // Session playtime counts from the title's start (gamingwithhomie/larp#3649);

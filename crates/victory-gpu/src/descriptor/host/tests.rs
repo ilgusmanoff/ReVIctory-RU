@@ -619,99 +619,20 @@ fn a_short_filling_is_looked_at_again_a_few_times() {
 /// wind field), and is 2D when the title names none.
 #[test]
 fn null_uavs_keep_the_titles_dimension() {
-    let d = null_uav_desc(Some(8), DXGI_FORMAT_R32_UINT);
+    let d = null_uav_desc(Some(8));
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-    let d = null_uav_desc(Some(5), DXGI_FORMAT_R32_UINT);
+    let d = null_uav_desc(Some(5));
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-    let dimension = |d| null_uav_desc(d, DXGI_FORMAT_R32_UINT).ViewDimension;
+    let dimension = |d| null_uav_desc(d).ViewDimension;
     assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
     assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
     assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
     // Multisampled UAVs need a cap; they stay 2D.
     assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
-}
-
-/// A null typed UAV's channel class is the shader handle's: float where the
-/// title's view format is float or normalized (typeless and depth too),
-/// unsigned integer where it is integer or names none. Four formats the old
-/// integer list got wrong are pinned explicitly (the maintainer's review).
-#[test]
-fn null_uavs_use_the_views_channel_class() {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    for f in [
-        DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R11G11B10_FLOAT,
-        DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_SNORM,
-        DXGI_FORMAT_R32_TYPELESS,
-        DXGI_FORMAT_D32_FLOAT,
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-    ] {
-        assert_eq!(null_uav_format(Some(f.0 as u32)), DXGI_FORMAT_R32_FLOAT, "{f:?}");
-    }
-    // 50 R8G8_UINT and 47 X24_TYPELESS_G8_UINT are integer; 54 R16_FLOAT and
-    // 61 R8_UNORM are float. The old list had all four backwards.
-    assert_eq!(null_uav_format(Some(50)), DXGI_FORMAT_R32_UINT);
-    assert_eq!(null_uav_format(Some(47)), DXGI_FORMAT_R32_UINT);
-    assert_eq!(null_uav_format(Some(54)), DXGI_FORMAT_R32_FLOAT);
-    assert_eq!(null_uav_format(Some(61)), DXGI_FORMAT_R32_FLOAT);
-    for f in [
-        DXGI_FORMAT_R32_UINT,
-        DXGI_FORMAT_R8G8_UINT,
-        DXGI_FORMAT_R32G32_SINT,
-        DXGI_FORMAT_R10G10B10A2_UINT,
-    ] {
-        assert_eq!(null_uav_format(Some(f.0 as u32)), DXGI_FORMAT_R32_UINT, "{f:?}");
-    }
-    // Names no format (raw/structured) or one no unordered view has.
-    for none in [None, Some(0), Some(94), Some(200)] {
-        assert_eq!(null_uav_format(none), DXGI_FORMAT_R32_UINT, "{none:?}");
-    }
-    // The dimension is the title's whichever class.
-    assert_eq!(
-        null_uav_desc(Some(2), null_uav_format(Some(57))).ViewDimension,
-        D3D12_UAV_DIMENSION_TEXTURE1D
-    );
-    assert_eq!(
-        null_uav_desc(None, null_uav_format(Some(28))).ViewDimension,
-        D3D12_UAV_DIMENSION_TEXTURE2D
-    );
-}
-
-/// `is_texture_view` is for texture objects and placed textures: a null
-/// object, a buffer SRV and a TLAS SRV are not textures, and neither is a
-/// placed buffer or a placed unordered view.
-#[test]
-fn is_texture_view_excludes_null_buffer_and_tlas_views() {
-    let mut tex_desc = [0u32; 10];
-    tex_desc[0] = 28;
-    tex_desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
-    let mut buf_desc = [0u32; 10];
-    buf_desc[0] = 39;
-    buf_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
-    let mut tlas_desc = [0u32; 10];
-    tlas_desc[1] = 11; // D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
-    tlas_desc[4] = 0x1000;
-
-    assert!(!is_texture_view(&View::Shader(0, None)));
-    assert!(!is_texture_view(&View::Shader(0, Some(tex_desc))));
-    assert!(!is_texture_view(&View::Shader(0, Some(buf_desc))));
-    assert!(!is_texture_view(&View::Shader(0, Some(tlas_desc))));
-    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(buf_desc))));
-    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(tlas_desc))));
-
-    let placed_tex = View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
-    let placed_buf = View::Placed(false, [1, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0], [0; 16]);
-    let placed_uav = View::Placed(true, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
-    assert!(is_texture_view(&placed_tex));
-    assert!(!is_texture_view(&placed_buf));
-    assert!(!is_texture_view(&placed_uav));
 }
 
 /// What the texture code asks of the spans (levels on demand): where
@@ -1104,15 +1025,15 @@ fn a_structured_view_made_raw_passes_the_host_check() {
     // bytes before the view's memory: bytes 192..2192.
     let (first, count) = raw_window(32, 8, 100, 20).unwrap();
     assert_eq!((first, count), (48, 500));
-    assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 4096, false));
+    assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 4096));
     // the format a raw view must name; the structured one's is refused
-    assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, first, count, 0, true, 4096, false));
+    assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, first, count, 0, true, 4096));
     // past the buffer, not on 16 bytes, no elements
-    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 2000, false));
+    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 2000));
     assert!(raw_window(4, 0, 100, 20).is_none());
-    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096, false));
+    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
     // a structured view the host takes as it is
-    assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096, false));
+    assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
 }
 
 /// The raw twin of a view shows the same bytes: typed and structured ones
@@ -2369,8 +2290,8 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
     // and verify the real D3D12 device stays healthy and releases COM refs cleanly.
     let cases = [
         (5u32, 0x1_0000_0005u64, super::super::NullDesc::BufferSrv),
-        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav(Some(28))),
-        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8), Some(10))), // 3D UAV
+        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav),
+        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8))), // 3D UAV
         (8u32, 0x1_0000_0008u64, super::super::NullDesc::TextureSrv(Some([28, 9, 0, 0, 0, 0, 0, 0, 0, 0]))), // Cube SRV
         (9u32, 0x1_0000_0009u64, super::super::NullDesc::Cbv),
     ];
@@ -2474,74 +2395,4 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     assert_eq!(crate::host::references(&buf), 1);
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
-}
-
-/// Whether the card has buffer views of a format, and typed unordered access
-/// views of it.
-fn format_support(host: &crate::host::Host, format: DXGI_FORMAT) -> (bool, bool) {
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-    // SAFETY: a plain query into our own structure.
-    unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT,
-            (&raw mut support).cast(),
-            size_of_val(&support) as u32,
-        )
-    }
-    .unwrap();
-    let bits = support.Support1.0;
-    (bits & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0, bits & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
-}
-
-/// A typed format with an element size but no buffer views on the card
-/// (sRGB, depth) is refused, as the card would remove the device for it.
-#[test]
-fn a_typed_buffer_view_needs_the_cards_buffer_support() {
-    let Some(host) = host() else {
-        eprintln!("no host GPU; skipped");
-        return;
-    };
-    for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
-        let (buffer, _) = format_support(host, format);
-        if format == DXGI_FORMAT_D32_FLOAT || !crate::device::on_wine() {
-            assert!(!buffer, "format {} has buffer views on this card", format.0);
-        }
-        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, false), buffer, "format {}", format.0);
-    }
-}
-
-/// A format the card reads from buffers is not always one it writes them in:
-/// an unordered access view also needs typed unordered access.
-#[test]
-fn a_typed_unordered_buffer_view_needs_typed_unordered_access() {
-    let Some(host) = host() else {
-        eprintln!("no host GPU; skipped");
-        return;
-    };
-    let format = DXGI_FORMAT_R32G32B32_FLOAT;
-    let (buffer, typed_uav) = format_support(host, format);
-    assert!(buffer);
-    assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
-    assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), typed_uav || crate::device::on_wine());
-}
-
-/// The typed formats every card has buffer views of stay available, within
-/// their buffer; raw and structured views are not asked about.
-#[test]
-fn common_typed_buffer_views_stay_available() {
-    let Some(_) = host() else {
-        eprintln!("no host GPU; skipped");
-        return;
-    };
-    for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
-        for uav in [false, true] {
-            assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
-            assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
-            assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
-        }
-    }
-    for uav in [false, true] {
-        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
-        assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
-    }
 }

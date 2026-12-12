@@ -80,6 +80,31 @@ pub(super) static FLUSH_SHAPE: [std::sync::atomic::AtomicU64; 6] = [const { std:
 /// `refresh_spans` straggler telemetry (`[wall_ns, max_span_ns, flushes]`).
 static SPARSE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static REFRESH_SPAN_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static SOFT_GUARD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn soft_guard_us_total() -> u64 {
+    SOFT_GUARD_US.load(Ordering::Relaxed)
+}
+
+/// Converts per-worker summed `PREPARING[0]` (`buf_copy_ms`) and
+/// `PREPARING[2]` (`tex_ms`) counters from a parallel refresh batch into
+/// proportional wall-clock microseconds excluding pre-guarding overhead.
+fn finish_parallel_prep_timing(before: [u64; 2], took_us: u64, guard_us: u64) {
+    let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+    let summed1 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+    let wall_work = took_us.saturating_sub(guard_us);
+    let total_sum = summed0.saturating_add(summed1);
+    let (copy_took, tex_took) = if total_sum == 0 {
+        (wall_work, 0)
+    } else {
+        let tex_took = ((wall_work as u128 * summed1 as u128) / total_sum as u128) as u64;
+        (wall_work.saturating_sub(tex_took), tex_took)
+    };
+    PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
+    PREPARING[0].fetch_add(copy_took, Ordering::Relaxed);
+    PREPARING[2].fetch_sub(summed1, Ordering::Relaxed);
+    PREPARING[2].fetch_add(tex_took, Ordering::Relaxed);
+}
 
 pub(super) fn refresh_diag_stats() -> ([u64; 2], [u64; 3]) {
     (
@@ -317,6 +342,14 @@ pub(super) fn split_line(frames: f64) {
 /// spread over the threads kept for the snapshots (`crate::shadow::wide`).
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
+fn should_wide_refresh(refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> bool {
+    if !wide_refresh() || refreshes.len() < 2 {
+        return false;
+    }
+    let bytes: usize = refreshes.iter().map(|r| r.2.saturating_sub(r.1)).sum();
+    (refreshes.len() >= 4 && bytes >= (128 << 10)) || bytes >= (512 << 10)
+}
+
 pub(super) fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -954,17 +987,18 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Partition `work` into soft-table spans (`soft::any`) versus truly
-        // non-soft spans (`ready_work`). Keeping ALL soft spans in `soft_work`
-        // guarantees every soft span is covered by ONE coalesced
-        // `guard_views_ranges_scoped_inline` + `PREGUARDED` scope (eliminating
-        // uncoalesced per-span `VirtualProtect` calls inside `Self::update`),
-        // while `victory-wide-*` concurrently refresh all non-soft `ready_work`
-        // and non-soft `ready_due` textures.
+        // Partition `work` into unsettled soft-table spans (`soft_work`) versus
+        // non-soft and already-settled soft spans (`ready_work`). A soft span
+        // with `check_per_page && !shadow.has_pending_any()` already proved in
+        // `nothing_new_fast_state()` that all its soft pages are settled
+        // (`QUIET && !WAITING`), so `victory-wide-*` can refresh it concurrently
+        // with `guard_views_ranges_scoped_inline` on `victory-submit` (and if a
+        // concurrent title fault opens an alias mid-flight, `soft::writes`
+        // outside `PREGUARDED` guards it on demand).
         let mut ready_work = Vec::with_capacity(work.len());
         let mut soft_work = Vec::new();
         for item in work {
-            if crate::soft::any(item.1, item.2) {
+            if crate::soft::any(item.1, item.2) && (!item.3 || item.0.has_pending_any()) {
                 soft_work.push(item);
             } else {
                 ready_work.push(item);
@@ -991,10 +1025,10 @@ impl Batch {
             // concurrently.
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add((ready_work.len() + soft_work.len()) as u64, Ordering::Relaxed);
-            if longest_first_on() && ready_work.len() > 2 {
+            if longest_first_on() && ready_work.len() > 1 {
                 ready_work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
             }
-            if longest_first_on() && ready_due.len() > 2 {
+            if longest_first_on() && ready_due.len() > 1 {
                 ready_due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
             }
             let soft_sr: Vec<(usize, usize)> = soft_work
@@ -1023,7 +1057,12 @@ impl Batch {
                     max.fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             });
+            let guard_started = std::time::Instant::now();
+            // `ready_handle` currently owns `victory-wide-*`; scanning inline on
+            // `victory-submit` avoids queueing behind ready refreshes and stalling overlap.
             let _soft_preguarded = crate::soft::guard_views_ranges_scoped_inline(&soft_sr);
+            let guard_us = guard_started.elapsed().as_micros() as u64;
+            SOFT_GUARD_US.fetch_add(guard_us, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let before_recull = soft_work.len();
             // Re-cull only spans that were unsettled before guarding (`!check_per_page`
@@ -1048,10 +1087,10 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((before_recull - soft_work.len()) as u64, Ordering::Relaxed);
             if !soft_work.is_empty() || !soft_due.is_empty() {
-                if longest_first_on() && soft_work.len() > 2 {
+                if longest_first_on() && soft_work.len() > 1 {
                     soft_work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
                 }
-                if longest_first_on() && soft_due.len() > 2 {
+                if longest_first_on() && soft_due.len() > 1 {
                     soft_due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
                 }
                 let max_soft = max_span_ns.clone();
@@ -1081,16 +1120,14 @@ impl Batch {
                 REFRESH_SPAN_STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             let took = started.elapsed().as_micros() as u64;
-            let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-            PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-            PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
-            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            finish_parallel_prep_timing(before, took, guard_us);
             #[cfg(feature = "diagnostics")]
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
         // Standard path (`!once_kept()`, or no soft spans, or no non-soft ready
         // work to overlap): guard all soft spans and soft textures once, then re-cull unsettled ones.
+        let mut guard_us = 0u64;
         let _soft_preguarded = if !soft_work.is_empty() || !soft_due.is_empty() {
             let sr: Vec<(usize, usize)> = soft_work
                 .iter()
@@ -1100,7 +1137,10 @@ impl Batch {
                     (at, at.saturating_add(len))
                 }))
                 .collect();
+            let guard_started = std::time::Instant::now();
             let guard = crate::soft::guard_views_ranges_scoped(&sr);
+            guard_us = guard_started.elapsed().as_micros() as u64;
+            SOFT_GUARD_US.fetch_add(guard_us, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let before_recull = soft_work.len();
             soft_work.retain_mut(|(shadow, from, to, check_per_page)| {
@@ -1131,7 +1171,7 @@ impl Batch {
         let mut due = ready_due;
         if work.is_empty() && due.is_empty() {
             let took = started.elapsed().as_micros() as u64;
-            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            PREPARING[0].fetch_add(took.saturating_sub(guard_us), Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
@@ -1150,7 +1190,7 @@ impl Batch {
             FLUSHES[2].fetch_add((all - work.len()) as u64, Ordering::Relaxed);
             if work.is_empty() && due.is_empty() {
                 let took = started.elapsed().as_micros() as u64;
-                PREPARING[0].fetch_add(took, Ordering::Relaxed);
+                PREPARING[0].fetch_add(took.saturating_sub(guard_us), Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return;
@@ -1161,18 +1201,12 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = work.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        let _soft_preguarded = if work.len() > 1 {
-            let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
-        } else {
-            None
-        };
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(work.len() as u64, Ordering::Relaxed);
-        if longest_first_on() && work.len() > 2 {
+        if longest_first_on() && work.len() > 1 {
             work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
         }
-        if longest_first_on() && due.len() > 2 {
+        if longest_first_on() && due.len() > 1 {
             due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
         }
         if !work.is_empty() || !due.is_empty() {
@@ -1206,10 +1240,7 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
-        PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        finish_parallel_prep_timing(before, took, guard_us);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -1304,14 +1335,16 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        if total_bytes < (256 << 10) && (self.fills.len() < FEW || total_bytes < (64 << 10)) {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            let part = fills.len().div_ceil(8).clamp(1, PART);
+            crate::shadow::wide_each(fills.len().div_ceil(part), move |i| {
+                for &(dst, src, len) in fills.iter().skip(i * part).take(part) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
@@ -1396,11 +1429,16 @@ impl Batch {
             if !sr.is_empty() {
                 let recull_started = std::time::Instant::now();
                 let guard = crate::soft::guard_views_ranges_scoped(&sr);
+                let guard_us = recull_started.elapsed().as_micros() as u64;
+                SOFT_GUARD_US.fetch_add(guard_us, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 let before_recull = self.refreshes.len();
                 self.refreshes
                     .retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
-                PREPARING[0].fetch_add(recull_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                PREPARING[0].fetch_add(
+                    (recull_started.elapsed().as_micros() as u64).saturating_sub(guard_us),
+                    Ordering::Relaxed,
+                );
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add((before_recull - self.refreshes.len()) as u64, Ordering::Relaxed);
                 if self.refreshes.is_empty() {
@@ -1414,7 +1452,8 @@ impl Batch {
             None
         };
         // Renderer port #6: looked at on the threads beside, below.
-        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
+        let go_wide = should_wide_refresh(&self.refreshes);
+        let beside = light && crate::watch::port_guard_plan() && go_wide;
         if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -1441,7 +1480,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if go_wide {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

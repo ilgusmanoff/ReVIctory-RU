@@ -437,14 +437,12 @@ fn ime_detach_wanted(value: Option<&str>) -> bool {
 }
 
 /// The runtime borderless toggle's key. F11 is the diagnostics builds'
-/// single-frame recorder and unmodified F12 is the screenshot's
-/// (`victory_gpu::screenshot`), so the toggle moved to Shift+F12; `F12` still
-/// names the toggle in `VICTORY_BORDERLESS_KEY` if that is set explicitly.
+/// single-frame recorder (`victory_gpu::flashrec`), so F12 is the default.
 const DEFAULT_BORDERLESS_KEY: Hotkey = Hotkey {
     vk: VK_F12,
     alt: false,
     ctrl: false,
-    shift: true,
+    shift: false,
 };
 
 /// A virtual key and the modifiers that must be down with it.
@@ -476,13 +474,6 @@ fn key_name(vk: u16) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
         _ => format!("0x{vk:02X}"),
     }
-}
-
-/// Whether a key message is the screenshot's: an unmodified F12 a fresh press
-/// (`repeat`: held down). The borderless toggle's default is Shift+F12, so
-/// the two never fire on one press.
-fn screenshot_key(vk: u16, repeat: bool, alt: bool, ctrl: bool, shift: bool) -> bool {
-    vk == VK_F12 && !repeat && !alt && !ctrl && !shift
 }
 
 /// What `VICTORY_BORDERLESS_KEY` says.
@@ -599,37 +590,6 @@ extern "system" fn window_proc(
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
     }
-    // F12 saves a screenshot of the next presented frame (the full-size one,
-    // as the player sees it) to `screenshots\` beside the executable
-    // (`VICTORY_SCREENSHOT=0` turns the key off, `VICTORY_SCREENSHOT_DIR`
-    // moves the folder); HDR10 is refused with a note. Taken before the
-    // borderless toggle, whose default is Shift+F12.
-    #[cfg(windows)]
-    if message == wm::WM_KEYDOWN
-        && is_toggleable_window(hwnd)
-        && screenshot_key(
-            wparam as u16,
-            lparam & (1 << 30) != 0,
-            key_down(VK_MENU),
-            key_down(VK_CONTROL),
-            key_down(VK_SHIFT),
-        )
-        && victory_gpu::screenshot::request()
-    {
-        return 0;
-    }
-    // Numpad 1-9 tags the current moment with a problem category for the
-    // report: the player points at what is wrong while it is visible.
-    #[cfg(windows)]
-    if message == wm::WM_KEYDOWN
-        && is_toggleable_window(hwnd)
-        && lparam & (1 << 30) == 0
-        && !key_down(VK_MENU)
-        && !key_down(VK_CONTROL)
-        && victory_gpu::problem::numpad(wparam as u16)
-    {
-        return 0;
-    }
     // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
     // counts for the mouse-look poll. No-op until the sink registered, and
     // the message still goes to the title's procedure below.
@@ -667,15 +627,6 @@ extern "system" fn window_proc(
     #[cfg(windows)]
     if message == wm::WM_MOUSEWHEEL {
         super::gameinput::wheel_moved(((wparam >> 16) as u16) as i16);
-    }
-    // Controller-gesture cursor hiding (#3562): the pad poll posted a
-    // REFRESH; the window thread checks the pointer and hides its stationary
-    // cursor, and a real move hands it back. A handled WM_SETCURSOR must
-    // answer TRUE so a child window's default processing (or the title's)
-    // cannot put its class cursor back over ours.
-    #[cfg(windows)]
-    if super::gameinput::pad_cursor::handle(hwnd, message, wparam, lparam) {
-        return isize::from(message == wm::WM_SETCURSOR);
     }
     // A CJK input method may re-attach itself whenever the window is focused;
     // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
@@ -722,9 +673,8 @@ extern "system" fn window_proc(
         return 0;
     }
     // Moving the mouse (>= 4 px from the last position, so synthetic focus
-    // WM_MOUSEMOVE messages are ignored) or clicking switches the prompts to
-    // the keyboard and mouse. The Windows pointer after a controller gesture
-    // is handed back by `gameinput::pad_cursor` on this thread.
+    // WM_MOUSEMOVE messages are ignored) or clicking restores the cursor after
+    // controller input auto-hid it.
     if matches!(
         message,
         wm::WM_MOUSEMOVE
@@ -756,13 +706,18 @@ extern "system" fn window_proc(
         } else {
             true
         };
-        if moved {
-            super::gameinput::note_mouse_move();
+        if moved && super::gameinput::note_mouse_activity() {
+            let set_lparam = (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16);
+            // SAFETY: asynchronous post to our own window on its UI thread.
+            unsafe {
+                let _ = wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, set_lparam);
+            }
         }
     }
     // Auto-hide the Windows cursor inside the game window's client area while
-    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim or the menu's
-    // "Hide cursor" is active, and restore it immediately when released.
+    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim, physical
+    // controller usage or the menu's "Hide cursor" is active, and restore it
+    // immediately when released.
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
         if (super::gameinput::cursor_locked() || victory_gpu::overlay::hide_cursor())
@@ -1286,35 +1241,6 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), victory_core::restart::exit_code(0) as u32) };
 }
 
-/// The title's message pump, the host's own. When it finds nothing the queue is
-/// empty and every message before it has been dispatched: the mouse camera
-/// dates the motion those brought by that moment (`gameinput::peek_found_nothing`
-/// -> `mousehook::pump_done`, #3706).
-pub extern "system" fn PeekMessageA(
-    message: *mut wm::MSG,
-    hwnd: HWND,
-    min: u32,
-    max: u32,
-    remove: u32,
-) -> i32 {
-    // SAFETY: the title's own arguments, forwarded.
-    let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
-    if found == 0 {
-        super::gameinput::peek_found_nothing(hwnd as usize, min, max);
-    }
-    found
-}
-
-/// The one export the title's ANSI message API set is answered for: the rest of
-/// that set stays the host's, and no other DLL name is answered with it.
-pub(crate) fn message_module() -> HleModule {
-    HleModule {
-        name: "lifecycle-message",
-        dlls: &["ext-ms-win-rtcore-ntuser-message-ansi-*"],
-        exports: vec![hle_export!(PeekMessageA)],
-    }
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "lifecycle",
@@ -1724,33 +1650,8 @@ mod tests {
         assert!(hotkey_matches(alt_enter, VK_RETURN, true, false, false));
         assert!(!hotkey_matches(alt_enter, VK_RETURN, false, false, false), "plain Enter");
         // F11 is the diagnostics frame recorder: the default must not be it.
-        // F12 alone is the screenshot's, so the toggle's default needs Shift.
         assert_eq!(DEFAULT_BORDERLESS_KEY.vk, VK_F12);
         assert_ne!(DEFAULT_BORDERLESS_KEY.vk, 0x7A);
-        assert_eq!(
-            DEFAULT_BORDERLESS_KEY,
-            Hotkey {
-                vk: VK_F12,
-                alt: false,
-                ctrl: false,
-                shift: true
-            }
-        );
-        assert!(
-            !hotkey_matches(DEFAULT_BORDERLESS_KEY, VK_F12, false, false, false),
-            "plain F12 is the screenshot's"
-        );
-        assert!(hotkey_matches(DEFAULT_BORDERLESS_KEY, VK_F12, false, false, true));
-    }
-
-    #[test]
-    fn only_an_unmodified_fresh_f12_is_the_screenshot_key() {
-        assert!(screenshot_key(VK_F12, false, false, false, false));
-        assert!(!screenshot_key(VK_F12, true, false, false, false), "held down");
-        assert!(!screenshot_key(VK_F12, false, true, false, false), "Alt+F12");
-        assert!(!screenshot_key(VK_F12, false, false, true, false), "Ctrl+F12");
-        assert!(!screenshot_key(VK_F12, false, false, false, true), "Shift+F12 is borderless");
-        assert!(!screenshot_key(0x7A, false, false, false, false), "F11 is the recorder");
     }
 
     #[test]
@@ -1969,38 +1870,5 @@ mod tests {
         assert_eq!(borderless.mode(), WindowMode::Borderless);
         let saved = borderless.saved.as_ref().expect("still the launch's state");
         assert_eq!(saved.placement.rcNormalPosition.left, 5);
-    }
-
-    #[test]
-    fn the_message_api_set_is_answered_for_the_pump_alone() {
-        use crate::registry::lookup;
-
-        let message = "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll";
-        let window = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
-        let notify = "api-ms-win-core-psm-appnotify-l1-1-0.dll";
-        assert_eq!(
-            lookup(message, "PeekMessageA"),
-            Some(super::PeekMessageA as *const () as usize)
-        );
-        // Nothing else of ours answers under the message set's name: the host's
-        // own does.
-        for name in [
-            "CreateWindowExA",
-            "CreateWindowExW",
-            "RegisterAppStateChangeNotification",
-            "UnregisterAppStateChangeNotification",
-            "RegisterAppConstrainedChangeNotification",
-            "UnregisterAppConstrainedChangeNotification",
-            "DispatchMessageA",
-            "GetMessageA",
-        ] {
-            assert_eq!(lookup(message, name), None, "{name}");
-        }
-        // And the pump is not answered under the names the window and
-        // notification exports have.
-        assert_eq!(lookup(window, "PeekMessageA"), None);
-        assert_eq!(lookup(notify, "PeekMessageA"), None);
-        assert!(lookup(window, "CreateWindowExA").is_some());
-        assert!(lookup(notify, "RegisterAppStateChangeNotification").is_some());
     }
 }
