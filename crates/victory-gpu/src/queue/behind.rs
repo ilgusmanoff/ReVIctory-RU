@@ -854,29 +854,36 @@ impl<W: Work> Lane<W> {
                 }
             }
         }
-        let Some(&(first, ..)) = heads.first() else {
+        let Some(&(_first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+        // `heads` is strictly oldest-first: a single pass picks any ready
+        // producer ahead of a later present, preserves FIFO order when a
+        // present predates later work on another queue, and lets a ready
+        // present run without forcing unrelated queues past unmet waits
+        // (`larpcity/larp #6286`).
+        let ready = heads.iter().find(|(_, _, ask, _)| match ask {
             Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
+            None => true,
         });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
+                // Nothing is free to run. Only a queue that itself has a
+                // present queued behind its unmet wait may be forced past it;
+                // other queues keep their waits intact (`larpcity/larp #6286`).
+                // (Not while there is work whose parts are not known: it may
+                // be what is waited for.)
+                if folded || !super::forces() {
                     return false;
                 }
                 let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                let Some(presenting_head) = heads.iter().find(|&&(_, q, _, _)| {
+                    state.items.iter().any(|e| e.number < limit && e.queue == q && e.what.shows())
+                }) else {
                     return false;
-                }
-                (first, true)
+                };
+                (presenting_head.0, true)
             }
         };
         let mut entry = {
@@ -2369,28 +2376,48 @@ mod tests {
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
 
-    /// A wait that nothing meets holds its queue until a present, which
-    /// comes behind everything given before it and before what comes after.
+    /// PresentX wait-forcing is scoped strictly to the presenting queue
+    /// (`larpcity/larp #6286`): an unrelated queue with an unmet wait stays
+    /// held across presents until its own fence is signalled, while ready work
+    /// on any queue still runs before the present.
     #[test]
-    fn a_present_goes_behind_everything_before_it_met_or_not() {
+    fn a_present_keeps_other_queue_waits_and_forces_only_its_own() {
+        FORCED_HERE.set(0);
         let lane = Lane::new();
         let log: Log = Default::default();
-        let f = fence();
+        let f_other = fence();
+        let f_self = fence();
         let run = |name| T::Run(name, log.clone());
-        lane.push(2, [T::Wait(f, 9), run("held")]);
+        // Queue 2 waits on f_other=9; Queue 1 draws and presents.
+        lane.push(2, [T::Wait(f_other, 9), run("other_held")]);
         lane.push(1, [run("draw")]);
         look(&lane);
         assert_eq!(*log.lock().unwrap(), ["draw"], "the wait holds its queue and no other");
-        lane.push(1, [T::Present("present", log.clone())]);
-        lane.push(1, [run("next frame")]);
-        lane.push(2, [T::Wait(f, 10), run("held again")]);
+
+        lane.push(1, [T::Present("present 1", log.clone()), run("next frame")]);
         look(&lane);
-        assert_eq!(*log.lock().unwrap(), ["draw", "held", "present", "next frame"]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["draw", "present 1", "next frame"],
+            "Queue 1 presents without forcing unrelated Queue 2"
+        );
+        assert_eq!(FORCED_HERE.get(), 0, "unrelated queue wait must not be forced");
+
+        // Now Queue 1 ITSELF has an unmet wait ahead of its own Present:
+        // Queue 1's wait IS forced, while Queue 2 STILL remains held.
+        lane.push(1, [T::Wait(f_self, 5), run("self_held"), T::Present("present 2", log.clone())]);
+        look(&lane);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["draw", "present 1", "next frame", "self_held", "present 2"],
+            "only the presenting queue's own unmet wait is forced"
+        );
         assert_eq!(FORCED_HERE.get(), 1);
-        // The second wait is met by a signal of the CPU.
-        crate::fence::set(f as This, 10);
+
+        // Once f_other is actually signalled, Queue 2 runs normally (not forced).
+        crate::fence::set(f_other as This, 9);
         look(&lane);
-        assert_eq!(log.lock().unwrap().last().unwrap(), "held again");
+        assert_eq!(log.lock().unwrap().last().unwrap(), "other_held");
         assert_eq!(FORCED_HERE.get(), 1);
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));

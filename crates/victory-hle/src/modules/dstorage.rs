@@ -2062,8 +2062,29 @@ fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usi
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
-/// How often a read the host refuses is tried again (about 0.25 s in all).
+/// How often a read the host refuses is tried again.
 const READ_RETRIES: u32 = 8;
+
+/// Waits (ms) when Windows refuses a read for transient kernel/system resource
+/// exhaustion (`ERROR_NO_SYSTEM_RESOURCES`, `ERROR_COMMITMENT_LIMIT`, etc.;
+/// ported from `VGLALALA/vodka-rdna` `add5f88a`): ~1.49 s total before failing.
+const TRANSIENT_RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14),
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451),
+/// `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA` (1453),
+/// `ERROR_COMMITMENT_LIMIT` (1455): transient kernel refusals worth a longer backoff.
+pub(super) fn is_transient_resource_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+pub(super) fn read_retry_delay_ms(error: &std::io::Error, tries: u32) -> u64 {
+    if is_transient_resource_error(error) {
+        TRANSIENT_RETRY_WAITS[tries.min((TRANSIENT_RETRY_WAITS.len() - 1) as u32) as usize]
+    } else {
+        1u64 << tries
+    }
+}
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -2095,20 +2116,47 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // opening it and the kernel's write fails the read (and a busy host
         // can refuse one): opened again and tried again, since the title
         // never learns of a failed read.
-        tracing::warn!(
-            %error,
-            offset = request.offset,
-            size = out.len(),
-            done,
-            tries,
-            "dstorage: a read of the file failed"
-        );
+        let transient = is_transient_resource_error(&error);
+        if transient {
+            static SAID_TRANSIENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID_TRANSIENT.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    %error,
+                    offset = request.offset,
+                    size = out.len(),
+                    done,
+                    tries,
+                    "dstorage: Windows refused a read for want of a resource; retrying with extended backoff (said once)"
+                );
+            }
+        } else {
+            tracing::warn!(
+                %error,
+                offset = request.offset,
+                size = out.len(),
+                done,
+                tries,
+                "dstorage: a read of the file failed"
+            );
+        }
         if tries == READ_RETRIES {
+            if transient {
+                tracing::warn!(
+                    %error,
+                    offset = request.offset,
+                    size = out.len(),
+                    done,
+                    tries,
+                    "dstorage: transient resource read retries exhausted"
+                );
+            }
             break Err(from_win32(&error));
         }
-        std::thread::sleep(std::time::Duration::from_millis(1 << tries));
+        std::thread::sleep(std::time::Duration::from_millis(read_retry_delay_ms(&error, tries)));
         tries += 1;
-        victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        if !transient {
+            victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        }
     };
     let ns = started.elapsed().as_nanos() as u64;
     READING.fetch_add(ns, Ordering::Relaxed);

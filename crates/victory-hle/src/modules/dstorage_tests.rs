@@ -1040,3 +1040,20 @@ fn scratch_buffers_are_kept_between_requests() {
     assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
 }
 
+#[test]
+fn transient_resource_errors_use_extended_backoff() {
+    for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert!(is_transient_resource_error(&err), "code {code} must be transient");
+        assert_eq!(read_retry_delay_ms(&err, 0), 2);
+        assert_eq!(read_retry_delay_ms(&err, 7), 1000);
+    }
+    for code in [2, 5, 38, 998] {
+        let err = std::io::Error::from_raw_os_error(code);
+        assert!(!is_transient_resource_error(&err), "code {code} must not be transient");
+        assert_eq!(read_retry_delay_ms(&err, 0), 1);
+        assert_eq!(read_retry_delay_ms(&err, 3), 8);
+    }
+    assert!(TRANSIENT_RETRY_WAITS.iter().sum::<u64>() < 2000);
+}
+

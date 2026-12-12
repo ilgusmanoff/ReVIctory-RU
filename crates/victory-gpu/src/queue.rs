@@ -201,7 +201,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held(None);
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -283,7 +283,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held(None);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -301,13 +301,12 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
-/// where a fence may have moved: after a signal and after a submission (a
-/// list's bottom-of-pipe write may be into a fence), never from inside
-/// one.
+/// Runs what waiting queues hold as far as their fences have been reached,
+/// each queue's in the order it was given. When `force_queue` is `Some(target)`
+/// (at a `PresentX`, `larpcity/larp #6286`), only `target` is allowed past
+/// unmet waits while every other queue keeps its waits intact.
 #[cfg(windows)]
-pub(crate) fn release_held(all: bool) {
+pub(crate) fn release_held(force_queue: Option<usize>) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -324,6 +323,7 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            let force = force_queue == Some(q);
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
@@ -331,11 +331,11 @@ pub(crate) fn release_held(all: bool) {
                 match held.first() {
                     None => break,
                     Some(Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence.as_this()) < *value =>
+                        if !force && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !force && !value_met(wait) => break,
                     Some(_) => {}
                 }
                 match held.remove(0) {
@@ -343,7 +343,7 @@ pub(crate) fn release_held(all: bool) {
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
-                        if all && !value_met(&wait) {
+                        if force && !value_met(&wait) {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -358,7 +358,7 @@ pub(crate) fn release_held(all: bool) {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held submission of {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {force})",
                                 order.len()
                             )
                         });
@@ -402,7 +402,7 @@ pub(crate) fn release_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
-                        if all {
+                        if force {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -655,7 +655,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held(None);
         return;
     }
     let _ = this;
@@ -904,7 +904,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held(None);
         }
     }
     let _ = (this, value);
@@ -1035,18 +1035,18 @@ extern "system" fn present(
         // The present goes into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
-        release_held(false);
+        release_held(None);
         crate::host::settle_for_present();
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
-        release_held(false);
+        release_held(None);
     }
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence: a wait is not kept across frames.
+    // shortcut: what the presenting queue still holds at a present runs now,
+    // whatever its fence; unrelated queues keep their waits (`larpcity/larp #6286`).
     #[cfg(windows)]
     if !behind::on() {
-        release_held(forces());
+        release_held(forces().then_some(this as usize));
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // HDR10 (`VICTORY_HDR10`): the colour space each plane is presented in,

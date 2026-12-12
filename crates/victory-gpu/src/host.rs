@@ -948,6 +948,25 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     }
 }
 
+/// Retires a batch of owned objects under a single lock of the caller's
+/// `RETIRED` shard (`larpcity/larp #6291`: batched shadow/window retirement
+/// with one `Box` and one lock acquisition per chunk).
+pub(crate) fn retire_many<T: 'static>(objects: Vec<T>) {
+    if objects.is_empty() {
+        return;
+    }
+    let count = objects.len() as u64;
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    retired().push_back((started, Retired::Any(Box::new(objects))));
+}
+
 /// Opt-in periodic memory-breakdown telemetry (`VICTORY_MEM_BREAKDOWN=1`):
 /// logs descriptor view-table & `HostHeap::kept` slot pinning counts every 5 s.
 pub(crate) fn mem_breakdown_on() -> bool {
@@ -5416,7 +5435,7 @@ fn late_helper() {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held(None);
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -5443,7 +5462,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
-        crate::queue::release_held(false);
+        crate::queue::release_held(None);
     }
 }
 

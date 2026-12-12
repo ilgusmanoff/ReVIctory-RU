@@ -5179,8 +5179,44 @@ fn mapped_idle_evictable(gpu_only: bool, written: bool) -> bool {
     !gpu_only && !written
 }
 
+/// Target batch byte size for retiring idle shadow windows (`larpcity/larp #6291`).
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Groups idle windows into ~16 MiB batches so `host::retire_many` takes the
+/// retired-shard lock once per chunk while keeping oversized windows intact.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
+    }
+}
+
+/// Non-blocking prune of expired `Weak<Shadow>` entries in [`CARDED`]
+/// (`larpcity/larp #6291`): keeps `CARDED` lean even on sweeps with zero evictions.
+fn prune_dead_carded() {
+    if let Ok(mut carded) = CARDED.try_write() {
+        carded.retain(|_, weak| weak.strong_count() > 0);
+    }
+}
+
 pub(crate) fn let_go_idle() {
     sweep_exact();
+    // Skip OS memory syscalls (`available_ram` / `ram_sample`) when no loose
+    // windows exist, still pruning any dead weak entries in `CARDED`.
+    if LOOSE.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        prune_dead_carded();
+        return;
+    }
     const IDLE_FRAMES: u64 = 4;
     const MIN_MAPPED_IDLE_MS: u64 = 5_000;
     const CRITICAL_AVAIL_BYTES: u64 = 1 << 30;
@@ -5354,20 +5390,22 @@ pub(crate) fn let_go_idle() {
             crate::host::trail(|| {
                 format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
             });
-        }
-        if ruled && !gone.is_empty() {
-            let now = crate::host::now_ms();
-            RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
-            RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
-        }
-        for shadow in gone {
-            LET_GO[0].fetch_add(1, Ordering::Relaxed);
-            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-            // Nothing runs now and nothing names it: freed at once unless a
-            // submission is running after all.
-            crate::host::retire(shadow);
+            if ruled {
+                let now = crate::host::now_ms();
+                RULED_COUNTS[0].fetch_add(went as u64, Ordering::Relaxed);
+                RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
+            }
+            LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+            LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+            // Retire in ~16 MiB batches under a single retired-shard lock per batch
+            // (`larpcity/larp #6291`).
+            batch_shadow_chunks(gone, |s| s.len, |_chunk_bytes, batch| {
+                crate::host::retire_many(batch);
+            });
         }
     }
+    // Even a sweep with no evictions prunes dead `Weak<Shadow>` entries from `CARDED`.
+    prune_dead_carded();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -11509,6 +11547,25 @@ mod copy_filter_tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         drop(g1);
         assert!(!waiter.join().unwrap());
+    }
+
+    #[test]
+    fn batch_shadow_chunks_groups_and_keeps_oversized_whole() {
+        const MIB: u64 = 1024 * 1024;
+        let items: Vec<u64> = [4, 12, 8, 20, 4].into_iter().map(|m| m * MIB).collect();
+        let mut batches = Vec::new();
+        super::batch_shadow_chunks(items, |&len| len, |bytes, batch| {
+            batches.push((bytes, batch.into_iter().map(|b| b / MIB).collect::<Vec<_>>()));
+        });
+        assert_eq!(
+            batches,
+            vec![
+                (16 << 20, vec![4, 12]),
+                (8 << 20, vec![8]),
+                (20 << 20, vec![20]),
+                (4 << 20, vec![4]),
+            ]
+        );
     }
 }
 
