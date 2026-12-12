@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65.1 GOLD` — база `v0.10.0` + `#3362` (полные векторы движения при резких поворотах) + `PHASE_QUEUE_WAIT` + `FSR Secondary LOD Bias & 16x AF` + `RDNA Mesh Wave32` + `DXR Skip Procedural & Hit Guard` + фикс дедлока `LIGHTING_FIRST` и чёткости `VRAM 83/88 · decalQuality=2`**  
-*Russian community PGO build (`v65.1 GOLD`): ReVIctory `v0.10.0` + `PHASE_QUEUE_WAIT` (with `LIGHTING_FIRST` hotfix: opt-in only & order-preserving shift) + `#3362` fast-turn motion vectors + FSR secondary LOD bias & 16x AF on AMD + SM 6.6 `MESH_WAVE32` + DXR `SKIP_PROCEDURAL_PRIMITIVES` & committed-hit guard + `VRAM 83/88` & `decalQuality=2`*
+**PGO-сборка `v65.2 GOLD` — база `v0.10.0` + `larp #6286` (PresentX wait scope) + `larp #6291` (батчинг shadow retire) + `dstorage` retry backoff + `#3362` + `PHASE_QUEUE_WAIT` + `FSR Secondary LOD Bias & 16x AF` + `RDNA Mesh Wave32` + `DXR Skip Procedural & Hit Guard`**  
+*Russian community PGO build (`v65.2 GOLD`): ReVIctory `v0.10.0` + `larp #6286` PresentX wait scope (incl. `behind.rs`) + `larp #6291` batched shadow retirement (`host::retire_many`) + `dstorage` extended transient OS retry backoff + `PHASE_QUEUE_WAIT` (`LIGHTING_FIRST` opt-in & order-preserving shift) + `#3362` fast-turn motion vectors + FSR secondary LOD bias & 16x AF + SM 6.6 `MESH_WAVE32` + DXR `SKIP_PROCEDURAL_PRIMITIVES` & committed-hit guard*
 
-[![Release](https://img.shields.io/badge/Release-v65.1%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.2%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,10 +24,15 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65.1 GOLD`?
+### 🌍 English Overview — What changed in `v65.2 GOLD`?
 
-Every change in `v65.1 GOLD` passed **unit tests + SHA-256-verified 4-arm ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
+Every change in `v65.2 GOLD` passed **unit tests (54/54) + SHA-256-verified 4-arm ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
 
+- **`v65.2` Streaming, Queue Sync & Shadow-Retire Stability Pack (0% shader/pipeline cache rebuild):**
+  - **DirectStorage extended transient OS retry backoff** (`VGLALALA/vodka-rdna@add5f88a`, [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs)): extends backoff `[2, 5, 10, 20, 50, 100, 300, 1000] ms` (~1.49 s total) on Windows transient resource refusals (`ERROR_NO_SYSTEM_RESOURCES 0x800705AA`, `ERROR_NOT_ENOUGH_MEMORY`, `ERROR_COMMITMENT_LIMIT`) to prevent `0x80000003` streaming crashes under heavy bursts.
+  - **PresentX unmet-wait scope** (`larpcity/larp #6286`, [queue.rs](crates/victory-gpu/src/queue.rs), [behind.rs](crates/victory-gpu/src/queue/behind.rs)): scopes `PresentX` unmet-wait forcing strictly to the presenting queue on both direct and `VICTORY_SUBMIT_PREP=full` (`behind.rs`) paths so unrelated compute/copy queues are never forced past unmet waits.
+  - **Batched idle shadow retirement** (`larpcity/larp #6291`, [shadow.rs](crates/victory-gpu/src/shadow.rs), [host.rs](crates/victory-gpu/src/host.rs)): adds `host::retire_many` (single lock + single allocation per 16 MiB chunk batch), early empty-list exit (skips OS RAM queries), and non-blocking dead-`CARDED` pruning.
+  - **4-arm ABBA (`v65.1` → `v65.2`, identical spawn, 0 errors, 0 over-budget):** 4-spot mean **`48.88 → 49.32 FPS` (`+0.90%`)**, `1% low` **`35.35 → 36.02 FPS` (`+1.9%`)**, heavy streaming `downtown_cruise` **`40.64 → 42.47 FPS` (`+1.83 FPS` / `+4.5%`)**.
 - **`v65.1` Stability & Sharpness Hotfix:**
   - **`VICTORY_LIGHTING_FIRST` deadlock fix:** a real-world 16-core hang dump (frame 48436) proved that swap-based promotion could push an earlier producer phase (`phase_id = 32`) behind its dependents (`phase 40/4/46/47`), deadlocking all 4 recording workers. `VICTORY_LIGHTING_FIRST` is now **OFF by default** (opt-in `=1` only) and uses an **order-preserving right-shift** instead of swap. `PHASE_QUEUE_WAIT` (wait instead of dropping on 128-slot ring full) remains ON by default.
   - **Texture sharpness & VRAM balance:** launcher updated to `VICTORY_VRAM_TARGET_PERCENT=83` / `VICTORY_TEXTURE_ROOM_PERCENT=88` (stops continuous eviction storms around 80–85% VRAM while keeping ~1.7 GB headroom) and stock `decalQuality=2` for crisp signs/newspapers.
@@ -44,26 +49,31 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65.1 GOLD`
+## 🇷🇺 Что нового в `v65.2 GOLD`
 
-Каждое изменение прошло **юнит-тесты + 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
+Каждое изменение прошло **юнит-тесты (54/54) + 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
-1. **`PHASE_QUEUE_WAIT` + хотфикс дедлока `LIGHTING_FIRST` (`v65.1`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `Edynu/larp-amd-rdna` + `VictoryX-dev/Revive #94`):
+1. **Пакет стабильности стриминга, очередей и теневых буферов (`v65.2`, `0%` пересборки кэша):**
+   - **DirectStorage retry backoff** ([dstorage.rs](crates/victory-hle/src/modules/dstorage.rs), порт `VGLALALA/vodka-rdna@add5f88a`): расширенная шкала повторов `[2..1000] мс` (~1.49 с) при временных отказах ресурсов Windows (`0x800705AA ERROR_NO_SYSTEM_RESOURCES` и др.) — защищает от вылетов `0x80000003` на пиках стриминга.
+   - **Ограничение форса `PresentX` одной очередью (`larpcity/larp #6286`)** ([queue.rs](crates/victory-gpu/src/queue.rs), [behind.rs](crates/victory-gpu/src/queue/behind.rs)): при `PresentX` с незакрытым ожиданием форсируется только сама презентующая очередь (исправлено и для прямого пути, и для продового `VICTORY_SUBMIT_PREP=full` в `behind.rs`) — соседние compute/copy-очереди больше не проталкиваются преждевременно.
+   - **Батчинг освобождения shadow-буферов (`larpcity/larp #6291`)** ([shadow.rs](crates/victory-gpu/src/shadow.rs), [host.rs](crates/victory-gpu/src/host.rs)): `host::retire_many` (один lock на пачку по 16 МБ), ранний выход без системных вызовов при пустом списке и неблокирующая очистка `CARDED`.
+   - **Чистый 4-прогонный ABBA (`v65.1` → `v65.2`):** средний FPS **`48.88 → 49.32` (`+0.90%`)**, `1% low` **`35.35 → 36.02` (`+1.9%`)**, тяжёлый стриминг `downtown_cruise` **`40.64 → 42.47` (`+1.83 FPS` / `+4.5%`)**, `0 ERROR`, `0 OVER BUDGET`.
+2. **`PHASE_QUEUE_WAIT` + хотфикс дедлока `LIGHTING_FIRST` (`v65.1`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `Edynu/larp-amd-rdna` + `VictoryX-dev/Revive #94`):
    - Перехватывает 3 проверки переполнения 128-слотового кольца параллельных render-фаз: при заполнении ждёт слот вместо молчаливого сброса задач (убирает 30-секундные зависания watchdog; откат `VICTORY_PHASE_QUEUE_WAIT=0`).
    - **Хотфикс `v65.1`:** анализ реального дампа зависания на 16-ядерном CPU (кадр 48436) показал, что swap в `LIGHTING_FIRST` может закинуть фазу-продюсер `phase_id = 32` позади зависимых задач `40/4/46/47`, вешая все 4 воркера. В `v65.1` `VICTORY_LIGHTING_FIRST` **выключен по умолчанию** (только явный opt-in `=1`), а внутри `swap` заменён на сохраняющий порядок сдвиг (`shift_promote_to_head`) с юнит-тестом.
    - В лаунчере обновлена VRAM-политика (`83 / 88%` вместо `78 / 85%`, убирает лишнюю эвикцию текстур на 80–85% VRAM) и возвращён стоковый `decalQuality=2` для чётких газет и вывесок.
-2. **Полные векторы движения камеры при быстрых поворотах (`#3362`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `hawttawtyprincess/CNF-KittyGasm`):
+3. **Полные векторы движения камеры при быстрых поворотах (`#3362`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `hawttawtyprincess/CNF-KittyGasm`):
    - Снимает консольный лимит поворота ~330°/с (`title+0x8752D4`, откат `VICTORY_TURN_LIMIT=1`) — FSR 4 / DLSS / Frame Generation получают полные motion vectors на резких разворотах мышью без шлейфов и рассыпания персонажей.
-3. **Чёткие текстуры под FSR (`words[12]` Secondary LOD Bias) + `16x` AF на AMD** ([sampler.rs](crates/victory-gpu/src/sampler.rs), [descriptor/host.rs](crates/victory-gpu/src/descriptor/host.rs)):
+4. **Чёткие текстуры под FSR (`words[12]` Secondary LOD Bias) + `16x` AF на AMD** ([sampler.rs](crates/victory-gpu/src/sampler.rs), [descriptor/host.rs](crates/victory-gpu/src/descriptor/host.rs)):
    - Учитывает консольный вторичный LOD-bias апскейлера (`-1.24` при Scale 0.85) и поднимает анизотропную фильтрацию динамических сэмплеров AMD до `16x`, не трогая статические сэмплеры (**`0%` пересборки кэша**, `0.0%` нагрузки на CPU, `gt50` `-33%`; откат `VICTORY_SECONDARY_BIAS=0` / `VICTORY_ANISOTROPY=0`).
-4. **Пакет RDNA 4 & DXR 1.1 шейдеров** ([emit/mod.rs](crates/victory-shader/src/emit/mod.rs), [lower/mod.rs](crates/victory-shader/src/emit/lower/mod.rs), [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs), [shader_cache.rs](crates/victory-gpu/src/shader_cache.rs)):
+5. **Пакет RDNA 4 & DXR 1.1 шейдеров** ([emit/mod.rs](crates/victory-shader/src/emit/mod.rs), [lower/mod.rs](crates/victory-shader/src/emit/lower/mod.rs), [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs), [shader_cache.rs](crates/victory-gpu/src/shader_cache.rs)):
    - **`VICTORY_MESH_WAVE32=1`** (включён на AMD в лаунчере, из `SousaTrashBin/larp RC7`) — SM 6.6 `[WaveSize(32)]` на mesh-шейдерах поднимает occupancy `.gs` на RDNA 4.
    - **`VICTORY_HWRT_SKIP_PROCEDURAL=1`** (из `Edynu/larp-amd-rdna` / `Sousa RC6`) — добавляет `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES (0x200)` в DXR `RayQuery`, убирая мёртвые ветки процедурных примитивов.
    - **`VICTORY_HWRT_HIT_GUARD=1`** (из `VGLALALA/vodka-rdna`) — ветка `CommittedStatus() == 1` перед чтением `Barycentrics` и `FrontFace` (исправляет чтение мусора на промахах DXR и чёрные вспышки в помещениях).
    - **Валидация:** все **64 реальных RT-шейдера** (381 поднятый DXR-цикл) прошли `dxil.dll` с **`0` ошибок**.
    - **ABBA на горячих кэшах:** **`+1.43 FPS` (`+3.19%`)**, `1% low` **`+1.78 FPS`**, пик `motel_idle` **`56.37 FPS`**, `0 ERROR`, `0 OVER BUDGET`, пик VRAM **`79%`**.
-5. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `83/88` и `BAR 512 / CARD_BUFFERS 1024`.
+6. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `83/88` и `BAR 512 / CARD_BUFFERS 1024`.
 
 ### ❌ Проверено и отброшено на честном ABBA
 - `VICTORY_UP_QUEUE=0` (`COPY_ON_GRAPHICS` из Sousa RC7): `-2.66%` (гибридный `VICTORY_UP_QUEUE=1` с порогом `256 KiB` в `ReVIctory` быстрее).
@@ -72,22 +82,21 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 📊 Бенчмарк `v65 GOLD` (Автобенч, `16:30`, реальные кадры без генерации)
+## 📊 Бенчмарк `v65.2 GOLD` (4-проходный SHA-256 ABBA, `16:30`, реальные кадры без генерации)
 
-Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · DXR 1.1 `balanced` · VRS · LOD 0.75/1.60 · Agility SDK 1.621**  
+Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · DXR 1.1 `balanced` · VRS · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
 *(с Async Frame Generation ×2 на экране ~×2 от цифр ниже)*:
 
-| Этап | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Средний FPS (4 точки) | 1% low | Пик VRAM |
+| Сборка (среднее по 2 прогонам ABBA) | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Средний FPS (4 точки) | 1% low | Пик VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `v64` / `GOLD v6` база | 54.75 | 45.95 | 43.06 | 37.57 | **45.33** | 30.66 | 79% |
-| + Волна 1 (`LIGHTING_FIRST` + `#3362`) | 55.06 | 47.24 | 41.99 | **40.10** (`+6.7%`) | **46.10** | 33.04 | 79% |
-| **`v65 GOLD` (+ Волна 4 RDNA 4 / DXR)** | **55.45** *(пик 56.37)* | **47.27** | **43.46** *(пик 44.50)* | **39.32** *(пик 41.40)* | **46.38** *(пик 46.97)* | **33.22** *(пик 35.08)* | **79%** |
+| `v65.1 GOLD` (`GOLD v7.1`) | 58.56 | 49.65 | 46.69 | 40.64 | **48.88** | 35.35 | 84% |
+| **`v65.2 GOLD` (`GOLD v7.2`)** | **58.31** | **49.39** *(1% low +2.96)* | **47.12** *(+0.44)* | **42.47** *(+1.83 / +4.5%)* | **49.32** *(+0.90%)* | **36.02** *(+0.67)* | **83%** |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай архив **`ReVIctory-RU-v65-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
+1. Скачай архив **`ReVIctory-RU-v65.2-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
 2. Запусти **`Victory-Launcher.cmd`** (или **`launcher/Victory-Launcher.cmd`** из репозитория).
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл своей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**.
