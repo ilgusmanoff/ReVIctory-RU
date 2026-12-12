@@ -484,8 +484,8 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_TARGET_BARRIERS'] = '1'
     $e['VICTORY_CARD_BUFFERS_MIN_KB'] = '256'
     $e['VICTORY_CARD_BUFFERS_MB'] = '1024'
-    $e['VICTORY_VRAM_TARGET_PERCENT'] = '78'
-    $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '85'
+    $e['VICTORY_VRAM_TARGET_PERCENT'] = '83'
+    $e['VICTORY_TEXTURE_ROOM_PERCENT'] = '88'
     $e['VICTORY_DRAWN_RESIDENCY'] = '0'
     $e['VICTORY_LEGACY_MUL'] = 'data'
     $e['VICTORY_SUBMIT_PREP'] = 'full'
@@ -501,6 +501,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_JOIN_BORROW'] = '1'
     $e['VICTORY_SAMPLE_MASK'] = '0'
     $e['VICTORY_RECOMP'] = '2'
+    $e['VICTORY_LIGHTING_FIRST'] = '0'
 
     if ($cfg.HwRt) {
         $e['VICTORY_HW_RT'] = '1'
@@ -581,9 +582,9 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if ($cfg.LodPreset -eq 'ultra') {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } elseif ($cfg.LodPreset -in @('mild', 'city', 'hydra', 'low')) {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } else {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=1,terrainShadowQuality=1,treeQuality=1,imposterQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=1,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=1,terrainShadowQuality=1,treeQuality=1,imposterQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     }
 
     switch ($cfg.LodPreset) {

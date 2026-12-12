@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65 GOLD` — база `v0.10.0` + `LIGHTING_FIRST` (барьерная защита, `>=12` ядер) + `#3362` (полные векторы движения при резких поворотах) + `FSR Secondary LOD Bias & 16x AF` + `RDNA 4 Mesh Wave32` + `DXR Skip Procedural & Hit Guard`**  
-*Russian community PGO build (`v65 GOLD`): ReVIctory `v0.10.0` + barrier-safe `LIGHTING_FIRST` (`>=12c`) & `PHASE_QUEUE_WAIT` + `#3362` fast-turn motion vectors + FSR secondary LOD bias & 16x AF on AMD + SM 6.6 `MESH_WAVE32` + DXR `SKIP_PROCEDURAL_PRIMITIVES` & committed-hit guard*
+**PGO-сборка `v65.1 GOLD` — база `v0.10.0` + `#3362` (полные векторы движения при резких поворотах) + `PHASE_QUEUE_WAIT` + `FSR Secondary LOD Bias & 16x AF` + `RDNA Mesh Wave32` + `DXR Skip Procedural & Hit Guard` + фикс дедлока `LIGHTING_FIRST` и чёткости `VRAM 83/88 · decalQuality=2`**  
+*Russian community PGO build (`v65.1 GOLD`): ReVIctory `v0.10.0` + `PHASE_QUEUE_WAIT` (with `LIGHTING_FIRST` hotfix: opt-in only & order-preserving shift) + `#3362` fast-turn motion vectors + FSR secondary LOD bias & 16x AF on AMD + SM 6.6 `MESH_WAVE32` + DXR `SKIP_PROCEDURAL_PRIMITIVES` & committed-hit guard + `VRAM 83/88` & `decalQuality=2`*
 
-[![Release](https://img.shields.io/badge/Release-v65%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.1%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,11 +24,13 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65 GOLD`?
+### 🌍 English Overview — What changed in `v65.1 GOLD`?
 
-Every change in `v65 GOLD` passed **unit tests + SHA-256-verified 4-arm ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
+Every change in `v65.1 GOLD` passed **unit tests + SHA-256-verified 4-arm ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
 
-- **Barrier-safe `LIGHTING_FIRST` + `PHASE_QUEUE_WAIT`** (ported from `Edynu/larp-amd-rdna` + `VictoryX-dev/Revive #94`, auto-enabled on `>= 12` physical cores, `VICTORY_LIGHTING_FIRST=0|1` / `VICTORY_PHASE_QUEUE_WAIT=0` override) — promotes the heavy lighting render job to the head of the 128-entry parallel ring without crossing render-phase barriers and waits instead of dropping jobs when full. **ABBA win: `downtown_cruise` `+2.53 FPS` (`+6.7%`), `1% low` `+5.12 FPS` (`+39%`), `>50 ms` hitches `-57%`, CPU `prep / 1k draws` `-4.15%`.**
+- **`v65.1` Stability & Sharpness Hotfix:**
+  - **`VICTORY_LIGHTING_FIRST` deadlock fix:** a real-world 16-core hang dump (frame 48436) proved that swap-based promotion could push an earlier producer phase (`phase_id = 32`) behind its dependents (`phase 40/4/46/47`), deadlocking all 4 recording workers. `VICTORY_LIGHTING_FIRST` is now **OFF by default** (opt-in `=1` only) and uses an **order-preserving right-shift** instead of swap. `PHASE_QUEUE_WAIT` (wait instead of dropping on 128-slot ring full) remains ON by default.
+  - **Texture sharpness & VRAM balance:** launcher updated to `VICTORY_VRAM_TARGET_PERCENT=83` / `VICTORY_TEXTURE_ROOM_PERCENT=88` (stops continuous eviction storms around 80–85% VRAM while keeping ~1.7 GB headroom) and stock `decalQuality=2` for crisp signs/newspapers.
 - **Fast-camera full motion vectors (`larpcity #3362`)** — removes the title's ~330°/s camera turn clamp (`title+0x8752D4`, `VICTORY_TURN_LIMIT=1` opts out) so FSR / DLSS / Frame Generation keep full motion vectors on fast mouse flicks with zero ghosting/breakup.
 - **Sharp FSR secondary LOD bias (`words[12]`) + `16x` AF floor on AMD dynamic samplers** (`VICTORY_SECONDARY_BIAS=0` / `VICTORY_ANISOTROPY=0` opt out, 0% shader/pipeline cache rebuild) — restores crisp mip selection under FSR (`-1.24` bias at Scale 0.85) with `0.0%` CPU overhead and `-33%` fewer `>50 ms` hitches.
 - **RDNA 4 & DXR 1.1 Shader Pack** (all 64 title RT shaders / 381 lifted loops validated with `dxil.dll`, `0` errors):
@@ -42,15 +44,15 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65 GOLD`
+## 🇷🇺 Что нового в `v65.1 GOLD`
 
 Каждое изменение прошло **юнит-тесты + 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
-1. **`LIGHTING_FIRST` (с барьерной защитой) + `PHASE_QUEUE_WAIT`** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `Edynu/larp-amd-rdna` + `VictoryX-dev/Revive #94`):
-   - Перехватывает 3 проверки переполнения 128-слотового кольца параллельных render-фаз: при заполнении ждёт слот вместо молчаливого сброса задач (убирает 30-секундные зависания watchdog).
-   - На CPU `>= 12` физических ядер автоматически продвигает тяжёлую задачу освещения (phase 1) в начало кольца, **строго не пересекая барьерные `0`-слоты** и при наличии `>= 16` свободных токенов командного буфера (`VICTORY_LIGHTING_FIRST=0|1`, `VICTORY_PHASE_QUEUE_WAIT=0`).
-   - **ABBA-результат:** `downtown_cruise` **`37.57 → 40.10 FPS` (`+6.7%`)**, `1% low` **`13.00 → 18.12 FPS` (`+39%`)**, статтеры `>50 мс` **`-57%`**, CPU `prep / 1k draws` **`-4.15%`**.
+1. **`PHASE_QUEUE_WAIT` + хотфикс дедлока `LIGHTING_FIRST` (`v65.1`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `Edynu/larp-amd-rdna` + `VictoryX-dev/Revive #94`):
+   - Перехватывает 3 проверки переполнения 128-слотового кольца параллельных render-фаз: при заполнении ждёт слот вместо молчаливого сброса задач (убирает 30-секундные зависания watchdog; откат `VICTORY_PHASE_QUEUE_WAIT=0`).
+   - **Хотфикс `v65.1`:** анализ реального дампа зависания на 16-ядерном CPU (кадр 48436) показал, что swap в `LIGHTING_FIRST` может закинуть фазу-продюсер `phase_id = 32` позади зависимых задач `40/4/46/47`, вешая все 4 воркера. В `v65.1` `VICTORY_LIGHTING_FIRST` **выключен по умолчанию** (только явный opt-in `=1`), а внутри `swap` заменён на сохраняющий порядок сдвиг (`shift_promote_to_head`) с юнит-тестом.
+   - В лаунчере обновлена VRAM-политика (`83 / 88%` вместо `78 / 85%`, убирает лишнюю эвикцию текстур на 80–85% VRAM) и возвращён стоковый `decalQuality=2` для чётких газет и вывесок.
 2. **Полные векторы движения камеры при быстрых поворотах (`#3362`)** ([phase_hooks.rs](apps/victory/src/phase_hooks.rs), порт из `hawttawtyprincess/CNF-KittyGasm`):
    - Снимает консольный лимит поворота ~330°/с (`title+0x8752D4`, откат `VICTORY_TURN_LIMIT=1`) — FSR 4 / DLSS / Frame Generation получают полные motion vectors на резких разворотах мышью без шлейфов и рассыпания персонажей.
 3. **Чёткие текстуры под FSR (`words[12]` Secondary LOD Bias) + `16x` AF на AMD** ([sampler.rs](crates/victory-gpu/src/sampler.rs), [descriptor/host.rs](crates/victory-gpu/src/descriptor/host.rs)):
@@ -61,7 +63,7 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
    - **`VICTORY_HWRT_HIT_GUARD=1`** (из `VGLALALA/vodka-rdna`) — ветка `CommittedStatus() == 1` перед чтением `Barycentrics` и `FrontFace` (исправляет чтение мусора на промахах DXR и чёрные вспышки в помещениях).
    - **Валидация:** все **64 реальных RT-шейдера** (381 поднятый DXR-цикл) прошли `dxil.dll` с **`0` ошибок**.
    - **ABBA на горячих кэшах:** **`+1.43 FPS` (`+3.19%`)**, `1% low` **`+1.78 FPS`**, пик `motel_idle` **`56.37 FPS`**, `0 ERROR`, `0 OVER BUDGET`, пик VRAM **`79%`**.
-5. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `78/85` и `BAR 512 / CARD_BUFFERS 1024`.
+5. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `83/88` и `BAR 512 / CARD_BUFFERS 1024`.
 
 ### ❌ Проверено и отброшено на честном ABBA
 - `VICTORY_UP_QUEUE=0` (`COPY_ON_GRAPHICS` из Sousa RC7): `-2.66%` (гибридный `VICTORY_UP_QUEUE=1` с порогом `256 KiB` в `ReVIctory` быстрее).
