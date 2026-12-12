@@ -37,13 +37,14 @@ jobs:
           cargo test -p victory-hle --lib --locked -- dstorage gameinput dsp vehicle xboxbvh
       - name: GPU unit tests (Compose, Finals, Overlay, SharedPool, Watch, Make, Library, Prep, Ahead, Thin, Land, SafeCopy, Samplers)
         run: |
-          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: pipeline::samplers:: pipeline::make:: pipeline::library:: watch:: host::prep:: texture::ahead:: list::thin:: land:: safecopy:: --test-threads=1
-      - name: Loader unit tests (Resolution, NoRT Prune)
+          cargo test -p victory-gpu --lib --locked -- compose:: finals:: overlay:: shared_pool:: sampler:: pipeline::samplers:: pipeline::make:: pipeline::library:: watch:: host::prep:: texture::ahead:: list::thin:: land:: safecopy:: --test-threads=1
+      - name: Loader & Shader unit tests (Resolution, NoRT Prune, Detour, RayQuery/Wave4)
         run: |
-          cargo test -p victory-loader --lib --locked -- resolution:: nort_prune::
-      - name: App unit tests (FSR scale, Prompts)
+          cargo test -p victory-loader --lib --locked -- resolution:: nort_prune:: detour::
+          cargo test -p victory-shader --lib --locked -- rayquery_tests::
+      - name: App unit tests (FSR scale, Prompts, Phase Hooks)
         run: |
-          cargo test -p victory --bin victory --locked -- fsr_4k prompts
+          cargo test -p victory --bin victory --locked -- fsr_4k prompts phase_hooks::
 
   launcher-check:
     name: Launcher Syntax & Policy Check

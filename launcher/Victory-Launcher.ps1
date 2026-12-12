@@ -225,6 +225,7 @@ function Detect-Hardware {
     $gl = $gpuName.ToLowerInvariant()
     $isRdna4 = ($gl -match '9070|9060|9080|9090')
     $isRdna3 = (-not $isRdna4 -and ($gl -match '7900|7800|7700|7600'))
+    $isAmd = ($isRdna4 -or $isRdna3 -or ($gl -match 'amd|radeon'))
     $isNvidia = ($gl -match 'nvidia|geforce|rtx')
     $isNvidia40Plus = ($isNvidia -and ($gl -match '40[5-9]0|50[5-9]0'))
     $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -236,6 +237,7 @@ function Detect-Hardware {
         RamGb = $ramGb
         GpuName = $gpuName
         VramGb = $vramGb
+        IsAmd = $isAmd
         IsRdna4 = $isRdna4
         IsRdna3 = $isRdna3
         IsNvidia = $isNvidia
@@ -493,6 +495,9 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     $e['VICTORY_FAST_MATH'] = '1'
     $e['VICTORY_NATIVE_FP16'] = '1'
     $e['VICTORY_MESH_SPLIT'] = '0'
+    if ($hw.IsAmd) {
+        $e['VICTORY_MESH_WAVE32'] = '1'
+    }
     $e['VICTORY_JOIN_BORROW'] = '1'
     $e['VICTORY_SAMPLE_MASK'] = '0'
     $e['VICTORY_RECOMP'] = '2'
@@ -500,6 +505,8 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     if ($cfg.HwRt) {
         $e['VICTORY_HW_RT'] = '1'
         $e['VICTORY_RT_PRESET'] = 'balanced'
+        $e['VICTORY_HWRT_SKIP_PROCEDURAL'] = '1'
+        $e['VICTORY_HWRT_HIT_GUARD'] = '1'
     } else {
         # A/B #1 proven winner: NORT_PRUNE=0 is both brighter and faster than Tier 2
         $e['VICTORY_NORT_PRUNE'] = '0'
@@ -867,7 +874,7 @@ function Run-BenchCase($victoryExe, $gameExe, $envMap, [string]$caseTag, [string
 function Format-BenchReport($results, $hw, $baseCfg, [string]$title) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("==========================================================================")
-    [void]$sb.AppendLine("  ReVIctory RU v64 Auto-Bench v2 (3-spot heavy driving)  |  $title")
+    [void]$sb.AppendLine("  ReVIctory RU v65 Auto-Bench v2 (3-spot heavy driving)  |  $title")
     [void]$sb.AppendLine("  Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     [void]$sb.AppendLine("==========================================================================")
     [void]$sb.AppendLine(("CPU : {0} ({1} threads)" -f $hw.CpuName, $hw.LogicalCores))
@@ -1070,7 +1077,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v64 — Launcher"
+        Title="ReVIctory RU v65 — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1444,7 +1451,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v64 GOLD PGO · v0.10.0 · RU" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65 GOLD PGO · LIGHTING_FIRST + #3362 + RDNA4/DXR" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -2166,7 +2173,7 @@ function Do-Launch([bool]$ForceTv4k) {
     Set-Busy $true "Проверка кэша ($modeLabel) и запуск ReVIctory..."
     $ci = Check-Cache $victoryExe $envMap
     if ($ci.Checked -and (-not $ci.ShadersFresh -or $ci.ShadersCount -eq 0)) {
-        Set-Busy $true "Первый запуск v64 ($modeLabel, v26): перевод шейдеров (~1.5 мин)..."
+        Set-Busy $true "Первый запуск v65 ($modeLabel): перевод шейдеров (~1.5 мин)..."
         Run-VictorySync $victoryExe 'shaders' $envMap | Out-Null
         Set-Busy $true "Прогрев пайплайнов ($modeLabel, ~1 мин)..."
         Invoke-WarmUsed $victoryExe $envMap -Again | Out-Null
