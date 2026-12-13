@@ -6966,8 +6966,14 @@ impl<'a> Lower<'a> {
         let tmin = match q.tmin {
             TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
             TMin::Value(v) => {
+                // Clamp non-positive tmin (including -0.0) to +0.0 so DXR
+                // validation and hardware trace agree; ordered <= leaves NaNs
+                // untouched for hardware/validation rejection (vodka-rdna v1.3.2).
                 let tv = self.i32_of(v).map_err(fail)?;
-                self.as_float(tv)
+                let raw = self.as_float(tv);
+                let zero = self.s.m.f32(0.0f32.to_bits());
+                let non_positive = self.s.m.cmp(self.cur, pred::OLE, raw, zero);
+                self.s.m.select(self.cur, non_positive, zero, raw)
             }
         };
         let entry_blk = self.cur;
