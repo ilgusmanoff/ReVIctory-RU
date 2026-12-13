@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65.4 GOLD` — база `v0.10.0` + `#496` фикс матриц DXIL RayQuery + `#497` 64-шардовый стриминг (`-46%` лока) + Wave A (`dstorage` inflate cache, плавный руль, HDR10 HUD-less 49/49) + Wave B (DXIL `branch_on_plain_conditions`, AMD `thread()`, `#6235` float atomic CAS, RDNA2 `keep_first_lane`)**  
-*Russian community PGO build (`v65.4 GOLD`): ReVIctory `v0.10.0` + `#496` DXIL RayQuery 187/188 matrix opcode fix (`RQ_OPT_REV=0x5251_0004`, prevents RX 9070 XT DXR page-fault device loss) + `#497` 64-sharded `SHOWN`/`COMING_SLICES` + 4096-entry Bloom filter (`-46%` streaming lock time) + Wave A + Wave B*
+**PGO-сборка `v65.5 GOLD` — база `v0.10.0` + хотфикс HDR10 FSR FrameGen ×2 + `#496` фикс матриц DXIL RayQuery + `#497` 64-шардовый стриминг (`-46%` лока) + Wave A (`dstorage` inflate cache, плавный руль) + Wave B (DXIL `branch_on_plain_conditions`, AMD `thread()`, `#6235` float atomic CAS, RDNA2 `keep_first_lane`)**  
+*Russian community PGO build (`v65.5 GOLD`): ReVIctory `v0.10.0` + HDR10 FSR FrameGen 2× hotfix (removes broken `PS_BlitHDRACES` HUD-less hook that fed stale frame N-3 and cancelled interpolation in HDR10) + `#496` DXIL RayQuery 187/188 matrix opcode fix + `#497` 64-sharded `SHOWN`/`COMING_SLICES` + Wave A + Wave B*
 
-[![Release](https://img.shields.io/badge/Release-v65.4%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.5%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,10 +24,12 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65.4 GOLD`?
+### 🌍 English Overview — What changed in `v65.5 GOLD`?
 
-Every wave in `v65.4 GOLD` passed **unit tests + `dxil.dll` validation + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
+Every wave in `v65.5 GOLD` passed **unit tests + `dxil.dll` validation + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
 
+- **`v65.5` Hotfix — Restores True 2× FSR Frame Generation in HDR10 (`0%` cache rebuild):**
+  - **Root cause fixed ([framegen.rs](crates/victory-gpu/src/framegen.rs)):** `8652ce3974dde3c4` / `76cf21306691cd0c` (ported from `larp-amd 4.7` in `v65.3`/`v65.4`) are `VS_Blit` + `PS_BlitHDRACES` (the ACES PQ scene tonemap blit), NOT the UI composite. Capturing HUD-less *before* `PS_BlitHDRACES` fed FSR 4.0.2 FrameGen a stale frame (`N-3`), causing FFX to classify 100% of pixels as static HUD and duplicate real frames instead of interpolating! Replaced with `VS_Blit_8e9c2e8a` / `PS_BlitUISDRToBackbuffer` (`88f437208de70cbf` / `6cf64d35bc433830`), which targets pre-tonemap linear `R11G11B10_FLOAT` (`format=26`) and is cleanly skipped for `format=24` PQ, restoring genuine 2× HDR10 interpolation (SDR `format=28` HUD-less remains active).
 - **`v65.4` — DXR RayQuery Matrix Fix (`#496`) & Sharded Streaming Locks (`#497`, 0% main PSO rebuild):**
   - **DXIL RayQuery opcode swap (`ReVIctory #496`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs)):** fixes swapped DXIL opcodes `CANDIDATE_WORLD_TO_OBJ_3X4` (`187`) ↔ `COMMITTED_OBJ_TO_WORLD_3X4` (`188`), bumps `RQ_OPT_REV` (`0x5251_0003 → 0x5251_0004`, retranslates ONLY ~64 RT shaders). Fixes inverted hit matrices and prevents RX 9070 XT DXR page-fault device loss.
   - **64-shard `SHOWN` + `COMING_SLICES` + 4096-entry Bloom filter (`ReVIctory #497`, [soft.rs](crates/victory-hle/src/modules/xmem/soft.rs), [soft.rs](crates/victory-gpu/src/soft.rs)):** eliminates the global streaming-page lock bottleneck, slashing `marking the pages bytes come into` lock time by **`-46%`** (`9.23 → 4.98 ms/s`, peak `29.0 → 14.7 ms/s`).
@@ -65,11 +67,13 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65.4 GOLD`
+## 🇷🇺 Что нового в `v65.5 GOLD`
 
-Каждая волна в `v65.4 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев `94 082 / 94 082` пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
+Каждая волна в `v65.5 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев `94 082 / 94 082` пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
+- **Хотфикс `v65.5` — возвращена честная интерполяция FSR Frame Generation ×2 в HDR10 (`0%` пересборки кэша):**
+  - В [framegen.rs](crates/victory-gpu/src/framegen.rs) убран ошибочный хук `8652ce3974dde3c4` / `76cf21306691cd0c` из `larp-amd 4.7` — по бинарным символам `known-shaders.bin` это `PS_BlitHDRACES` (финальный ACES PQ-тонмап самой 3D-сцены). Захват HUD-less *до* него отдавал FSR 4.0.2 старый кадр `N-3`, из-за чего генератор помечал 100% экрана как статичный UI и дублировал реальный кадр вместо интерполяции. Заменено на реальный `PS_BlitUISDRToBackbuffer` (`88f437208de70cbf` / `6cf64d35bc433830`), который рисует в линейный `R11G11B10_FLOAT` (`format=26`) и безопасно пропускается для `format=24` PQ — честные нейрокадры ×2 в HDR10 полностью восстановлены (в SDR HUD-less работает штатно).
 0. **Волна `v65.4` — фикс матриц DXR RayQuery (`#496`) + 64-шардовый стриминг (`#497`, 0% пересборки основных PSO):**
    - **Фикс опкодов DXIL RayQuery (`ReVIctory #496`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs)):** исправлен своп `CANDIDATE_WORLD_TO_OBJ_3X4` (`187`) ↔ `COMMITTED_OBJ_TO_WORLD_3X4` (`188`), поднят `RQ_OPT_REV` (`0x5251_0003 → 0x5251_0004`, пересобираются только ~64 RT-шейдера). Исправляет инвертированные матрицы попаданий RT и убирает риск page-fault device-loss на RX 9070 XT.
    - **64-шардовый `SHOWN` / `COMING_SLICES` + Bloom 4096 (`ReVIctory #497`, [soft.rs](crates/victory-hle/src/modules/xmem/soft.rs), [soft.rs](crates/victory-gpu/src/soft.rs)):** убирает глобальный lock стриминга — время `marking the pages bytes come into` упало на **`-46%`** (`9.23 → 4.98 мс/с`, пик `29.0 → 14.7 мс/с`).
@@ -115,10 +119,10 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 📊 Бенчмарк `v65.4 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
+## 📊 Бенчмарк `v65.5 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
 
 Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · DXR 1.1 `balanced` · VRS · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
-*(с Async Frame Generation ×2 на экране ~×2 от цифр ниже, в HDR10 HUD-less 49/49 кадров)*:
+*(с Async Frame Generation ×2 на экране честные ×2 от цифр ниже и в SDR, и в HDR10)*:
 
 | Этап ABBA (среднее по 2 прогонам A vs B) | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Средний FPS (4 точки) | 1% low | `gt50` (фризы >50 мс) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -130,7 +134,7 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай архив **`ReVIctory-RU-v65.4-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
+1. Скачай архив **`ReVIctory-RU-v65.5-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
 2. Запусти **`Victory-Launcher.cmd`** (или **`launcher/Victory-Launcher.cmd`** из репозитория).
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл своей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**.
