@@ -279,6 +279,7 @@ function Load-Config($hw) {
             CompactHud      = $false
             ReverbBypass    = $false
             SplitUi1440p    = $false
+            SmoothSteering  = $true
         }
         Save-Config $cfg
     }
@@ -293,7 +294,8 @@ function Load-Config($hw) {
         @('NightShadowLift', $false),
         @('CompactHud', $false),
         @('ReverbBypass', $false),
-        @('SplitUi1440p', $false)
+        @('SplitUi1440p', $false),
+        @('SmoothSteering', $true)
     )) {
         if ($null -eq $cfg.PSObject.Properties[$pair[0]]) {
             $cfg | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
@@ -557,6 +559,7 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_KEYBOARD_DRIVING'] = '1'
         $e['VICTORY_VEHICLE_AUTO_CENTER'] = 'auto'
     }
+    $e['VICTORY_SMOOTH_STEERING'] = $(if ($cfg.SmoothSteering) { '1' } else { '0' })
     $e['VICTORY_HIDE_CURSOR'] = '1'
     $e['VICTORY_SCREENSHOT'] = '1'
     $e['VICTORY_FFX_RENDER_ALIGN'] = '8'
@@ -1078,7 +1081,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v65 — Launcher"
+        Title="ReVIctory RU v65.3 GOLD — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1452,7 +1455,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v65 GOLD PGO · LIGHTING_FIRST + #3362 + RDNA4/DXR" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65.3 GOLD PGO · Wave A+B + HDR10 HUD-less + RDNA4/DXR" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1644,6 +1647,8 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                           ToolTip="VICTORY_REVERB_BYPASS=1 — отключает тяжёлую CPU-свёртку эха (+1% Low в No-RT, экономит процессор)."/>
                                 <CheckBox x:Name="chkSplitUi1440" Content="4K UI на 1440p" Style="{StaticResource ToggleTile}"
                                           ToolTip="VICTORY_SPLIT_UI_4K=1 для профиля 2K (2560×1440): чёткий 4K-интерфейс поверх сцены 1440p (#403)."/>
+                                <CheckBox x:Name="chkSmoothSteering" Content="Плавный руль (A/D)" Style="{StaticResource ToggleTile}"
+                                          ToolTip="VICTORY_SMOOTH_STEERING=1 — плавный прогрессивный поворот руля с клавиатуры (120 мс нарастание, быстрый возврат в центр, без резких рывков, #4329)."/>
                             </WrapPanel>
                         </StackPanel>
                     </Border>
@@ -1782,7 +1787,7 @@ foreach ($name in @(
     'btnProfUltrawide','btnProfTv4k','btnProf2k','btnProf1080p',
     'chkHwRt','chkFg','chkHdr','chkDirectMouse','chkSkipIntro',
     'cmbUpscaler','cmbScale','cmbLod','cmbMipDrop',
-    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkNightLift','chkCompactHud','chkReverbBypass','chkSplitUi1440',
+    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkNightLift','chkCompactHud','chkReverbBypass','chkSplitUi1440','chkSmoothSteering',
     'txtGameExe','btnBrowse','btnWarm','btnWarmBoth','btnHvci','btnRxTweaks','btnApollo','btnLog','btnOpenLogs','btnShortcut',
     'btnBenchCurrent','btnBenchRtAb','btnBenchScaleAb','btnBenchLast',
     'lblStatus','progress','btnPlay','txtPlayBtn','btnPlayTv'
@@ -1967,6 +1972,7 @@ function Sync-ConfigToUI {
     $ui.chkCompactHud.IsChecked   = [bool]$cfg.CompactHud
     $ui.chkReverbBypass.IsChecked = [bool]$cfg.ReverbBypass
     $ui.chkSplitUi1440.IsChecked  = [bool]$cfg.SplitUi1440p
+    $ui.chkSmoothSteering.IsChecked = [bool]$cfg.SmoothSteering
         $ui.txtGameExe.Text          = $(if ($cfg.GameExe) { $cfg.GameExe } else { '(не выбран — нажми «Выбрать...»)' })
     $script:loadingUi = $false
     Update-LiveSummary
@@ -1992,6 +1998,7 @@ function Sync-UIToConfig([bool]$recheckCache = $false) {
     $cfg.CompactHud      = ($ui.chkCompactHud.IsChecked -eq $true)
     $cfg.ReverbBypass    = ($ui.chkReverbBypass.IsChecked -eq $true)
     $cfg.SplitUi1440p    = ($ui.chkSplitUi1440.IsChecked -eq $true)
+    $cfg.SmoothSteering  = ($ui.chkSmoothSteering.IsChecked -eq $true)
     Save-Config $cfg
     Update-LiveSummary
     if ($recheckCache) { Refresh-CachePillOnly }
@@ -2166,6 +2173,7 @@ function Do-Launch([bool]$ForceTv4k) {
         CompactHud      = $(if ($ForceTv4k) { $false } else { [bool]$cfg.CompactHud })
         ReverbBypass    = [bool]$cfg.ReverbBypass
         SplitUi1440p    = $(if ($ForceTv4k) { $false } else { [bool]$cfg.SplitUi1440p })
+        SmoothSteering  = [bool]$cfg.SmoothSteering
     }
 
     $spNow = Is-BgVramRunning
@@ -2341,7 +2349,7 @@ $ui.btnProf2k.Add_Click({ $cfg.DisplayProfile = '2k'; if ($cfg.Scale -eq '0.67' 
 $ui.btnProf1080p.Add_Click({ $cfg.DisplayProfile = '1080p'; if ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
 
 foreach ($cb in @($ui.cmbUpscaler,$ui.cmbScale,$ui.cmbLod,$ui.cmbMipDrop)) { $cb.Add_SelectionChanged({ Sync-UIToConfig $false }) }
-foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkNightLift,$ui.chkCompactHud,$ui.chkReverbBypass,$ui.chkSplitUi1440)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
+foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkNightLift,$ui.chkCompactHud,$ui.chkReverbBypass,$ui.chkSplitUi1440,$ui.chkSmoothSteering)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
 $ui.chkHwRt.Add_Click({ Sync-UIToConfig $true })
 
 $ui.btnBrowse.Add_Click({ Pick-GameExe })
