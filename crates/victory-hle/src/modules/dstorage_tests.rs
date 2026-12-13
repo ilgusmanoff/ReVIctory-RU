@@ -443,6 +443,7 @@ fn lanes(staging: u64) -> Lanes {
         staged: 0,
         staging,
         starved: false,
+        finished_waiters: 0,
         clock: [0; 3],
         now: 0,
         lane_now: [0; 3],
@@ -1055,5 +1056,79 @@ fn transient_resource_errors_use_extended_backoff() {
         assert_eq!(read_retry_delay_ms(&err, 3), 8);
     }
     assert!(TRANSIENT_RETRY_WAITS.iter().sum::<u64>() < 2000);
+}
+
+#[test]
+fn prepare_commands_sorts_each_batch_independently() {
+    let make_read = |size: u32, tag: u64| {
+        let mut r = request(ZLIB, std::ptr::null_mut(), 0, std::ptr::null(), 0, size as usize);
+        r.destination_size = size;
+        r.tag = tag;
+        Command::Read(Read { request: r, note: Note::default() })
+    };
+    let array = status_array(2).cast::<Instance<StatusArray>>();
+    let make_status = |index: u32| {
+        add_ref_instance(array);
+        Command::Status(Status {
+            array,
+            index,
+            enqueued: 0,
+            aliases: 0,
+            need: None,
+            enqueued_us: counts::now_us(),
+            held_us: 0,
+        })
+    };
+    let cmds = vec![
+        make_read(100, 1),
+        make_read(4000, 2),
+        make_read(500, 3),
+        make_status(0),
+        make_read(200, 4),
+        make_read(8000, 5),
+        make_status(1),
+    ];
+    let prepared = prepare_commands(cmds, true, false);
+    let order: Vec<(u64, Option<u64>)> = prepared
+        .iter()
+        .map(|(rel, c)| match c {
+            Command::Read(r) => (*rel, Some(r.request.tag)),
+            Command::Status(_) => (*rel, None),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (1, Some(2)),
+            (2, Some(3)),
+            (0, Some(1)),
+            (3, None),
+            (5, Some(5)),
+            (4, Some(4)),
+            (6, None),
+        ]
+    );
+    drop(prepared);
+    release::<StatusArray>(array);
+}
+
+#[test]
+fn submitted_entries_tracks_lifecycle() {
+    let mut l = lanes(STAGING);
+    l.lanes.insert(0, Lane::new(0, 64));
+    let shared = Arc::clone(&l.lanes[&0].shared);
+    assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 0);
+    read(&mut l, 0, 0, 16);
+    read(&mut l, 0, 0, 32);
+    l.submit(0, false);
+    assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 2);
+    let j1 = l.start().unwrap();
+    // Moving from reads -> running keeps submitted_entries at 2.
+    assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 2);
+    l.finish(&j1, Ok(()));
+    assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 1);
+    let j2 = l.start().unwrap();
+    l.finish(&j2, Ok(()));
+    assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 0);
 }
 
