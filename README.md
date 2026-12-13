@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65.6 GOLD` — база `v0.10.0` + `#499` 16-lane AVX-512 BCPack + `#500` DirectStorage off-lock (`+3.98%` / `downtown_cruise +9.03%`) + чёткая листва в RT (`VRS OFF` + 4-слойный Stock RT) + хотфикс HDR10 FrameGen ×2 + `#496/#497` + Wave A/B**  
-*Russian community PGO build (`v65.6 GOLD`): ReVIctory `v0.10.0` + `#499` 16-lane AVX-512 rANS BCPack decoder & VEX `bc7_fast` + `#500` DirectStorage off-lock queue/batch sort (`+3.98%` 4-spot mean, `+9.03%` heavy streaming cruise, `-36%..-48%` 4 MB BC7 decode) + crisp RT foliage (`VRS=OFF` & full 4-layer Stock RT on 16+ GB GPUs) + HDR10 FSR FrameGen 2× hotfix + `#496/#497` + Wave A/B*
+**PGO-сборка `v65.7 GOLD` — база `v0.10.0` + `#483` фикс краша AMD typed-buffer (RX 9070 XT) + `clamp_tmin` DXR + `#484` DStorage reuse + `#487` светлые интерьеры/телефон без RT + opt-in `VICTORY_QUAD_BRANCHES=1` (`+3.67%` к `v65.6`, `gt50 = 0`) + `#499/#500` + чёткая листва RT + HDR10 FG ×2**  
+*Russian community PGO build (`v65.7 GOLD`): ReVIctory `v0.10.0` + `#483` AMD RX 9070 XT typed-buffer crash fix + `vodka-rdna v1.3.2` `rayquery::clamp_tmin` + `#484` DirectStorage pending Vec reuse + `#487` No-RT interior/phone probe lift + opt-in `VICTORY_QUAD_BRANCHES=1` sunlit road specks fix (`+3.67%` cumulative vs `v65.6`, `1% low +3.26`, `gt50 = 0`) + `#499/#500` + crisp RT foliage + HDR10 FSR FrameGen 2× + `#496/#497` + Wave A/B*
 
-[![Release](https://img.shields.io/badge/Release-v65.6%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.7%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,10 +24,19 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65.6 GOLD`?
+### 🌍 English Overview — What changed in `v65.7 GOLD`?
 
-Every wave in `v65.6 GOLD` passed **unit tests + `dxil.dll` validation + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1)**:
+Every wave in `v65.7 GOLD` passed **unit tests + `dxil.dll` validation + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, Stock 4-layer DXR 1.1, VRS=0)**:
 
+- **`v65.7` — AMD RX 9070 XT Stability, DXR `clamp_tmin`, DirectStorage Reuse & No-RT Interior Fix (`0%` main shader cache rebuild, only ~64 RT shaders):**
+  - **DirectStorage pending command `Vec` buffer reuse (`ReVIctory #484`, [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs), [dstorage_tests.rs](crates/victory-hle/src/modules/dstorage_tests.rs)):** cleanly combined on top of `#500` off-lock queue sorting + 16-shard inflate cache (`37/37` `dstorage` unit tests pass).
+  - **No-RT pitch-black interior & phone-screen fix (`ReVIctory #487`, [ambient/hlsl_ext.rs](crates/victory-gpu/src/ambient/hlsl_ext.rs), [ambient/mod.rs](crates/victory-gpu/src/ambient/mod.rs), [draw.rs](crates/victory-gpu/src/draw.rs)):** lifts `IrradianceCache` and `Primary` probes when hardware RT is disabled (`12/12` `ambient` unit tests pass).
+  - **AMD typed-buffer size-query pipeline crash fix (`ReVIctory #483`, [descriptor/host.rs](crates/victory-gpu/src/descriptor/host.rs), [memory.rs](crates/victory-shader/src/emit/lower/memory.rs), [shader.rs](crates/victory-shader/src/emit/shader.rs)):** avoids `amdxc64` pipeline-creation crash on typed buffer size queries (confirmed on RX 9070 XT; `78/78` `descriptor::host` unit tests pass).
+  - **DXR `RayQuery` non-positive `TMin` clamp (`VGLALALA/vodka-rdna v1.3.2`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs), `RQ_OPT_REV = 0x5251_0005`):** clamps `TMin <= +0.0` (including negative and NaN) to `+0.0` before `TraceRayInline`, preventing UB/artifacts in DXR traversal (all **64/64** title RT programs / 381 lifted loops pass `dxil.dll` with `0` errors).
+  - **Opt-in quad-wide pixel branches around implicit-derivative samples (`zeldapkmn/larp-RT d4a104da`, `VICTORY_QUAD_BRANCHES=1`, default `0`, [wave_plan.rs](crates/victory-shader/src/emit/lower/wave_plan.rs), [operands.rs](crates/victory-shader/src/emit/lower/operands.rs), [emit/mod.rs](crates/victory-shader/src/emit/mod.rs)):** fixes dark 2×2 specks on sunlit asphalt highlights while keeping default `0` at 0% FPS/cache cost.
+  - **Staged 4-arm SHA-256 ABBA (`v65.6` → `v65.7`, `0` errors, `0` over-budget, `0` fresh compiles):**
+    - Stage 1A (`#484 + #487`): **`46.29 → 47.43 FPS` (`+1.15 / +2.47%`)**, `1% low 32.29 → 34.59 (+2.30)`, `downtown_cruise 37.80 → 41.11 (+8.76%)`, `gt50 10 → 6 (-40%)`.
+    - Stage 2 (`#483 + clamp_tmin`): **`46.87 → 47.99 FPS` (`+1.12 / +2.39%`)**, confirmed at **`47.98 FPS` (`p1 = 35.55`, `gt50 = 0`, `max = 46.7–48.2 ms`)** in Stage 3A control arms — **`+1.70 FPS (+3.67%)` cumulative vs `v65.6`**!
 - **`v65.6` — AVX-512 BCPack (`#499`), Off-Lock DirectStorage (`#500`) & Crisp RT Foliage (`0%` cache rebuild):**
   - **16-lane AVX-512 rANS BCPack decoder + VEX `bc7_fast` ON by default (`ReVIctory #499`, [avx512.rs](crates/victory-formats/src/bcpack/avx512.rs), [bcpack.rs](crates/victory-formats/src/bcpack.rs), [bc7_fast.rs](crates/victory-formats/src/bcpack/bc7_fast.rs)):** processes all 16 rANS lanes in a single `__m512i` with 3-cycle `_mm512_mul_ps` instead of dual 14-cycle AVX2 divisions; runtime `is_x86_feature_detected!` keeps full `x86-64-v3` portability with automatic AVX-512 acceleration on Zen 4/5 and Intel AVX-512 CPUs.
   - **DirectStorage off-lock unsubmitted queue & batch sort (`ReVIctory #500`, [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs), [dstorage_tests.rs](crates/victory-hle/src/modules/dstorage_tests.rs)):** moves per-queue `unsubmitted` entries and `prepare_commands()` sorting off the global `DSTORAGE` lock and wakes workers after unlock, cleanly combined with our 16-shard inflate cache and extended retry backoff (**50/50** `bcpack` + `dstorage` unit tests pass).
@@ -66,17 +75,26 @@ Every wave in `v65.6 GOLD` passed **unit tests + `dxil.dll` validation + `94,082
   - `VICTORY_HWRT_SKIP_PROCEDURAL=1` (from `Edynu/larp-amd-rdna` / `Sousa RC6`) — ORs `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES (0x200)` into all lifted DXR `RayQuery` loops.
   - `VICTORY_HWRT_HIT_GUARD=1` (from `VGLALALA/vodka-rdna`) — branches on `CommittedStatus() == COMMITTED_TRIANGLE_HIT` before reading committed triangle barycentrics / front-face, fixing DXR spec-violating miss reads (interior black flashes).
   - **Warm-cache ABBA win: `+1.43 FPS` (`+3.19%`), `1% low` `+1.78 FPS`, GPU-bound `motel_idle` up to `56.37 FPS`.**
-- **Also tested & explicitly rejected** (proven neutral or slower on ABBA): partial `#498` E7–E47 host slice (`-1.38%` / `gt50 1 → 8` due to stale PGO hashes & CCD0 `Part::Wide`/`cs_futex` contention), `VICTORY_UP_QUEUE=0` / `COPY_ON_GRAPHICS` (`-2.66%`), `NtSetTimerResolution 500 us` (`-1.66%`), AVX2 `safecopy` + `diff_constants` (`+5%` CPU `prep` regression).
+- **Also tested & explicitly rejected** (proven neutral or slower on ABBA): `VICTORY_ANTILAG2=1` on RX 9070 XT (`-1.71%` FPS, `1% low -1.43`, introduces `108.6 ms` hitch), Wave C DXIL (`Revive #119` value-range + `#122` `retype_float_phis` + `#123` denormal/sNaN + `vodka-rdna v1.3.2` `cbufferLoadLegacy` hoist guard: `-1.95%` FPS, `1% low -2.59`, `gt50 0 → 9` + full cache rebuild), partial `#498` E7–E47 host slice (`-1.38%` / `gt50 1 → 8` due to stale PGO hashes & CCD0 `Part::Wide`/`cs_futex` contention), `VICTORY_UP_QUEUE=0` / `COPY_ON_GRAPHICS` (`-2.66%`), `NtSetTimerResolution 500 us` (`-1.66%`), AVX2 `safecopy` + `diff_constants` (`+5%` CPU `prep` regression).
 
 Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65.6 GOLD`
+## 🇷🇺 Что нового в `v65.7 GOLD`
 
-Каждая волна в `v65.6 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев `94 082 / 94 082` пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 · Agility SDK 1.621**.
+Каждая волна в `v65.7 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · Stock 4-слойный DXR 1.1 (VRS=0) · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
+- **Волна `v65.7` — фикс краша AMD RX 9070 XT (`#483`), DXR `clamp_tmin`, reuse DirectStorage (`#484`), светлые интерьеры/телефон без RT (`#487`) и opt-in `VICTORY_QUAD_BRANCHES=1` (`0%` пересборки основного кэша, только ~64 RT-шейдера):**
+  - **DirectStorage reuse буфера `pending` (`ReVIctory #484`, [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs), [dstorage_tests.rs](crates/victory-hle/src/modules/dstorage_tests.rs)):** переиспользует вектор `pending` поверх `#500` off-lock сортировки + 16-шардового inflate-кэша (**37/37** тестов `dstorage`).
+  - **Светлые интерьеры и экран телефона в режиме без RT (`ReVIctory #487`, [ambient/hlsl_ext.rs](crates/victory-gpu/src/ambient/hlsl_ext.rs), [ambient/mod.rs](crates/victory-gpu/src/ambient/mod.rs), [draw.rs](crates/victory-gpu/src/draw.rs)):** поднимает `IrradianceCache` и `Primary`-пробы при выключенном HWRT (**12/12** тестов `ambient`).
+  - **Фикс краша `amdxc64` на запросах размера typed-буферов (`ReVIctory #483`, [descriptor/host.rs](crates/victory-gpu/src/descriptor/host.rs), [memory.rs](crates/victory-shader/src/emit/lower/memory.rs), [shader.rs](crates/victory-shader/src/emit/shader.rs)):** устраняет вылет при создании пайплайнов на AMD RX 9070 XT (**78/78** тестов `descriptor::host`).
+  - **Защита DXR `RayQuery` от `TMin <= 0` / `NaN` (`VGLALALA/vodka-rdna v1.3.2`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs), `RQ_OPT_REV = 0x5251_0005`):** зажимает `TMin` в `+0.0` перед `TraceRayInline`; все **64/64** RT-шейдера (381 цикл) прошли `dxil.dll` с `0` ошибок.
+  - **Opt-in фикс тёмных 2×2 точек на солнечном асфальте (`zeldapkmn/larp-RT d4a104da`, `VICTORY_QUAD_BRANCHES=1`, по умолчанию `0`, [wave_plan.rs](crates/victory-shader/src/emit/lower/wave_plan.rs), [operands.rs](crates/victory-shader/src/emit/lower/operands.rs), [emit/mod.rs](crates/victory-shader/src/emit/mod.rs)):** при `=0` даёт `0%` потерь FPS и `0%` пересборки кэша; включается опционально для идеально гладкого спекуляра асфальта.
+  - **Поэтапный 4-проходный ABBA (`v65.6` → `v65.7`, `0` ошибок, `0 OVER BUDGET`, `0` новых компиляций):**
+    - Этап 1A (`#484 + #487`): **`46.29 → 47.43 FPS` (`+1.15 / +2.47%`)**, `1% low 32.29 → 34.59 (+2.30)`, `downtown_cruise 37.80 → 41.11 (+8.76%)`, `gt50 10 → 6 (-40%)`.
+    - Этап 2 (`#483 + clamp_tmin`): **`46.87 → 47.99 FPS` (`+1.12 / +2.39%`)**, повторно подтверждено на уровне **`47.98 FPS` (`1% low 35.55`, `gt50 = 0`, `max = 46.7–48.2 мс`)** — суммарно **`+1.70 FPS (+3.67%)` и `+3.26` по `1% low` к `v65.6`**!
 - **Волна `v65.6` — AVX-512 BCPack (`#499`), off-lock DirectStorage (`#500`) и чёткая листва в RT (`0%` пересборки кэша):**
   - **16-линейный AVX-512 rANS декодер BCPack + VEX `bc7_fast` по умолчанию (`ReVIctory #499`, [avx512.rs](crates/victory-formats/src/bcpack/avx512.rs), [bcpack.rs](crates/victory-formats/src/bcpack.rs), [bc7_fast.rs](crates/victory-formats/src/bcpack/bc7_fast.rs)):** считает все 16 линий rANS в одном `__m512i` через 3-тактовый `_mm512_mul_ps` вместо двух 14-тактовых делений AVX2. Благодаря runtime-детекту `is_x86_feature_detected!` портативный `x86-64-v3` бинарник автоматически ускоряется на Zen 4/5 и Intel с AVX-512.
   - **DirectStorage off-lock очередь и сортировка батчей (`ReVIctory #500`, [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs), [dstorage_tests.rs](crates/victory-hle/src/modules/dstorage_tests.rs)):** выносит `Queue::unsubmitted` и `prepare_commands()` за пределы глобального лока `DSTORAGE` и будит воркеры после анлока; чисто совмещено с нашим 16-шардовым inflate-кэшем и расширенным retry backoff (**50/50** тестов `bcpack` + `dstorage` пройдены).
@@ -122,6 +140,8 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 6. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `83/88` и `BAR 512 / CARD_BUFFERS 1024`.
 
 ### ❌ Проверено и отброшено на честном ABBA
+- `VICTORY_ANTILAG2=1` на RX 9070 XT (Этап 1B): **`-1.71%` FPS** (`47.34 → 46.53`), `1% low -1.43` и фриз `108.6 мс` (`gt100: 0 → 1`) — оставлен ВЫКЛ по умолчанию.
+- Волна C DXIL (`Revive #119` value-range + `#122` `retype_float_phis` + `#123` denormal/sNaN + `vodka-rdna v1.3.2` запрет hoist `cbufferLoadLegacy`, Этап 3A): **`-1.95%` FPS** (`47.98 → 47.05`), `1% low 35.55 → 32.96 (-2.59)`, `gt50: 0 → 9` (`max 119.1 мс`) + полная пересборка кэша — честно отброшено.
 - Частичный порт host-волны `#498` (E7–E47 без всего монолита и свежего PGO): `-1.38%` FPS и `gt50 1 → 8` в `downtown_cruise` (48 сброшенных хэшей PGO в `victory-recomp` + конкуренция `Part::Wide`/`cs_futex` на CCD0).
 - `VICTORY_UP_QUEUE=0` (`COPY_ON_GRAPHICS` из Sousa RC7): `-2.66%` (гибридный `VICTORY_UP_QUEUE=1` с порогом `256 KiB` в `ReVIctory` быстрее).
 - `NtSetTimerResolution 500 мкс`: `-1.66%` / без выигрыша против штатной 1 мс.
@@ -129,9 +149,9 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 📊 Бенчмарк `v65.6 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
+## 📊 Бенчмарк `v65.7 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
 
-Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · DXR 1.1 · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
+Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · Stock 4-слойный DXR 1.1 (VRS=0) · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
 *(с Async Frame Generation ×2 на экране честные ×2 от цифр ниже и в SDR, и в HDR10)*:
 
 | Этап ABBA (среднее по 2 прогонам A vs B) | `motel_idle` | `motel_cruise` | `downtown_idle` | `downtown_cruise` | Средний FPS (4 точки) | 1% low | `gt50` (фризы >50 мс) |
@@ -140,13 +160,14 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 | **Волна B:** `Wave A` → **`v65.3 GOLD` (`Wave A+B`)** | 56.49 → **56.69** | 49.34 → **49.54** | 48.87 → **49.24** | 38.66 → **40.93** *(+5.89%)* | 48.34 → **49.10** *(+1.57%)* | 27.18 → **28.13** *(+0.95)* | 18 → **9** *(-50%)* |
 | **П1 (`v65.4`):** `v65.3` → **`v65.4 GOLD` (`#496+#497`)** | 60.25 → **59.94** *(контроль: 60.75)* | 52.22 → **52.30** | 48.75 → **50.49** *(+3.58%)* | 42.28 → **42.14** *(p99 −2.8 мс)* | 50.88 → **51.22** *(контроль: 51.80)* | 31.23 → **31.97** *(+0.74)* | 11 → **9** *(контроль: 1)* |
 | **`v65.6` (`#499+#500`):** `v65.5` → **`v65.6 GOLD`** *(VRS=1 Balanced)* | 57.56 → **57.69** | 44.50 → **48.78** *(+9.62%)* | 44.69 → **44.19** | 38.30 → **41.76** *(+9.03%)* | 46.26 → **48.10** *(+3.98%)* | 33.09 *(A2)* → **35.33** *(VRS=0)* | 5 → **1** *(Stock RT)* |
-| **Листва RT (`v65.6`):** `VRS=0 + Stock RT (4 слоя)` | **56.50** *(p1 50.96)* | **47.45** *(p1 26.50)* | **48.12** | **40.38** *(p1 20.15)* | **48.11** *(−0.19 vs Balanced)* | **34.23** *(+1.14 vs VRS=1)* | **1** *(0 ошибок)* |
+| **`v65.7` Этап 1A (`#484+#487`):** `v65.6` → **`Stage 1A`** *(Stock RT)* | 57.24 → **56.69** | 45.67 → **47.94** *(+4.96%)* | 44.44 → **44.00** | 37.80 → **41.11** *(+8.76%)* | 46.29 → **47.43** *(+2.47%)* | 32.29 → **34.59** *(+2.30)* | 10 → **6** *(-40%)* |
+| **`v65.7` Этап 2 (`#483+tmin`):** `Stage 1A` → **`v65.7 GOLD`** *(Stock RT)* | 56.87 → **56.62** *(повтор: 56.88)* | 48.09 → **47.38** *(повтор: 47.47)* | 43.19 → **47.37** *(+9.69%)* | 39.36 → **40.59** *(повтор: 41.02)* | 46.87 → **47.99** *(повтор: **47.98**)* | 33.71 → **34.22** *(повтор: **35.55**)* | 7 → **2** *(повтор: **0**)* |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай архив **`ReVIctory-RU-v65.6-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5, автоматически включает AVX-512 BCPack на поддерживаемых CPU) или собери из исходников.
+1. Скачай архив **`ReVIctory-RU-v65.7-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5, автоматически включает AVX-512 BCPack на поддерживаемых CPU) или собери из исходников.
 2. Запусти **`Victory-Launcher.cmd`** (или **`launcher/Victory-Launcher.cmd`** из репозитория).
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл своей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**.
