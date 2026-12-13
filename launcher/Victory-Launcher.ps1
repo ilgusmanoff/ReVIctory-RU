@@ -1081,7 +1081,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v65.3 GOLD — Launcher"
+        Title="ReVIctory RU v65.4 GOLD — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1455,7 +1455,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v65.3 GOLD PGO · Wave A+B + HDR10 HUD-less + RDNA4/DXR" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65.4 GOLD PGO · #496 RayQuery + #497 Shard + Wave A+B + HDR10" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>

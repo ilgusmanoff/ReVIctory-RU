@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65.3 GOLD` — база `v0.10.0` + Wave A (`dstorage` inflate cache, `larp #3392/#4169/#6123/#4329` плавный руль, HDR10 HUD-less UI capture 49/49) + Wave B (DXIL `branch_on_plain_conditions`, AMD `thread()`, `larp #6235` float atomic CAS compaction, RDNA2 `keep_first_lane`)**  
-*Russian community PGO build (`v65.3 GOLD`): ReVIctory `v0.10.0` + Wave A (`dstorage_inflate_cache` 16-shard CLOCK zlib working set, `larp #3392` checksum coalescing, `#4169` linear texture batching, `#6123` `made_host` settle, `#4329` progressive smooth keyboard steering, HDR10 HUD-less UI composite hashes `49/49` frames) + Wave B (`branch_on_plain_conditions`, AMD `thread()` repeated-branch fold, `larp #6235` global float atomic CAS compaction, RDNA2-gated `keep_first_lane`)*
+**PGO-сборка `v65.4 GOLD` — база `v0.10.0` + `#496` фикс матриц DXIL RayQuery + `#497` 64-шардовый стриминг (`-46%` лока) + Wave A (`dstorage` inflate cache, плавный руль, HDR10 HUD-less 49/49) + Wave B (DXIL `branch_on_plain_conditions`, AMD `thread()`, `#6235` float atomic CAS, RDNA2 `keep_first_lane`)**  
+*Russian community PGO build (`v65.4 GOLD`): ReVIctory `v0.10.0` + `#496` DXIL RayQuery 187/188 matrix opcode fix (`RQ_OPT_REV=0x5251_0004`, prevents RX 9070 XT DXR page-fault device loss) + `#497` 64-sharded `SHOWN`/`COMING_SLICES` + 4096-entry Bloom filter (`-46%` streaming lock time) + Wave A + Wave B*
 
-[![Release](https://img.shields.io/badge/Release-v65.3%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.4%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,10 +24,14 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65.3 GOLD`?
+### 🌍 English Overview — What changed in `v65.4 GOLD`?
 
-Every wave in `v65.3 GOLD` passed **unit tests (121/121 across `victory-dxil`, `victory-shader`, `victory-hle`, `victory-gpu`, `victory-formats`) + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
+Every wave in `v65.4 GOLD` passed **unit tests + `dxil.dll` validation + `94,082 / 94,082` warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, DXR 1.1 `balanced`, VRS)**:
 
+- **`v65.4` — DXR RayQuery Matrix Fix (`#496`) & Sharded Streaming Locks (`#497`, 0% main PSO rebuild):**
+  - **DXIL RayQuery opcode swap (`ReVIctory #496`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs)):** fixes swapped DXIL opcodes `CANDIDATE_WORLD_TO_OBJ_3X4` (`187`) ↔ `COMMITTED_OBJ_TO_WORLD_3X4` (`188`), bumps `RQ_OPT_REV` (`0x5251_0003 → 0x5251_0004`, retranslates ONLY ~64 RT shaders). Fixes inverted hit matrices and prevents RX 9070 XT DXR page-fault device loss.
+  - **64-shard `SHOWN` + `COMING_SLICES` + 4096-entry Bloom filter (`ReVIctory #497`, [soft.rs](crates/victory-hle/src/modules/xmem/soft.rs), [soft.rs](crates/victory-gpu/src/soft.rs)):** eliminates the global streaming-page lock bottleneck, slashing `marking the pages bytes come into` lock time by **`-46%`** (`9.23 → 4.98 ms/s`, peak `29.0 → 14.7 ms/s`).
+  - **4-arm ABBA (`v65.3` → `v65.4`, 104/104 unit tests, 0 errors, 0 over-budget):** 4-spot mean **`50.88 → 51.22 FPS` (`+0.68%`)** (peaking at **`51.80 FPS` mean / `52.25 FPS` arm, `gt50 = 0–1`** in follow-up ABBA), `downtown_idle` **`+1.74 FPS (+3.58%)`**, `downtown_cruise` `p99 50.1 → 47.3 ms (-2.8 ms)`, `max_ms 79.9 → 57.6 ms`.
 - **`v65.3` Wave A — Streaming, GPU Coalescing, Smooth Steering & HDR10 HUD-less Fix (`0%` cache rebuild):**
   - **DirectStorage 16-shard CLOCK zlib inflate cache** ([dstorage_inflate_cache.rs](crates/victory-hle/src/modules/dstorage_inflate_cache.rs), [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs)): 512 MiB on 32 GB RAM / 768 MiB on 48+ GB (`VICTORY_INFLATE_CACHE_MB`), supports both normal & `PAGE_DESTINATION` targets. Measured **`4.66–4.87 GB` reused (`46k–60k` hits, 24–28% hit rate)** in an 85s run, cutting `dstorage` longest read from `23–49 ms` down to **`0.7 ms`**.
   - **GPU checksum dispatch coalescing (`larp #3392`) & `made_host` settle (`#6123`)** ([host.rs](crates/victory-gpu/src/host.rs)) + **linear texture slice copy batching (`#4169`)** ([texture.rs](crates/victory-formats/src/texture.rs)).
@@ -55,17 +59,21 @@ Every wave in `v65.3 GOLD` passed **unit tests (121/121 across `victory-dxil`, `
   - `VICTORY_HWRT_SKIP_PROCEDURAL=1` (from `Edynu/larp-amd-rdna` / `Sousa RC6`) — ORs `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES (0x200)` into all lifted DXR `RayQuery` loops.
   - `VICTORY_HWRT_HIT_GUARD=1` (from `VGLALALA/vodka-rdna`) — branches on `CommittedStatus() == COMMITTED_TRIANGLE_HIT` before reading committed triangle barycentrics / front-face, fixing DXR spec-violating miss reads (interior black flashes).
   - **Warm-cache ABBA win: `+1.43 FPS` (`+3.19%`), `1% low` `+1.78 FPS`, GPU-bound `motel_idle` up to `56.37 FPS`.**
-- **Also tested & explicitly rejected** (proven neutral or slower on ABBA): `VICTORY_UP_QUEUE=0` / `COPY_ON_GRAPHICS` (`-2.66%`), `NtSetTimerResolution 500 us` (`-1.66%`), AVX2 `safecopy` + `diff_constants` (`+5%` CPU `prep` regression).
+- **Also tested & explicitly rejected** (proven neutral or slower on ABBA): partial `#498` E7–E47 host slice (`-1.38%` / `gt50 1 → 8` due to stale PGO hashes & CCD0 `Part::Wide`/`cs_futex` contention), `VICTORY_UP_QUEUE=0` / `COPY_ON_GRAPHICS` (`-2.66%`), `NtSetTimerResolution 500 us` (`-1.66%`), AVX2 `safecopy` + `diff_constants` (`+5%` CPU `prep` regression).
 
 Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65.3 GOLD`
+## 🇷🇺 Что нового в `v65.4 GOLD`
 
-Каждая волна в `v65.3 GOLD` прошла **юнит-тесты (121/121) + валидацию `dxil.dll` + прогрев `94 082 / 94 082` пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
+Каждая волна в `v65.4 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев `94 082 / 94 082` пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · DXR 1.1 `balanced` · VRS · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
+0. **Волна `v65.4` — фикс матриц DXR RayQuery (`#496`) + 64-шардовый стриминг (`#497`, 0% пересборки основных PSO):**
+   - **Фикс опкодов DXIL RayQuery (`ReVIctory #496`, [rayquery.rs](crates/victory-shader/src/emit/lower/rayquery.rs)):** исправлен своп `CANDIDATE_WORLD_TO_OBJ_3X4` (`187`) ↔ `COMMITTED_OBJ_TO_WORLD_3X4` (`188`), поднят `RQ_OPT_REV` (`0x5251_0003 → 0x5251_0004`, пересобираются только ~64 RT-шейдера). Исправляет инвертированные матрицы попаданий RT и убирает риск page-fault device-loss на RX 9070 XT.
+   - **64-шардовый `SHOWN` / `COMING_SLICES` + Bloom 4096 (`ReVIctory #497`, [soft.rs](crates/victory-hle/src/modules/xmem/soft.rs), [soft.rs](crates/victory-gpu/src/soft.rs)):** убирает глобальный lock стриминга — время `marking the pages bytes come into` упало на **`-46%`** (`9.23 → 4.98 мс/с`, пик `29.0 → 14.7 мс/с`).
+   - **4-проходный ABBA (`v65.3` → `v65.4`, 104/104 тестов, 0 ошибок):** средний FPS **`50.88 → 51.22` (`+0.68%`)** (в контрольном прогоне **`51.80 FPS`**, пиковый рукав **`52.25 FPS`**, `gt50 = 0–1`), `downtown_idle +1.74 FPS (+3.58%)`, `downtown_cruise p99 50.1 → 47.3 мс (-2.8 мс)`, `max_ms 79.9 → 57.6 мс`.
 1. **Волна A (`v65.3`, `0%` пересборки шейдеров) — стриминг, батчинг GPU, плавный руль и HDR10 HUD-less:**
    - **DirectStorage 16-шардовый CLOCK-кэш zlib** ([dstorage_inflate_cache.rs](crates/victory-hle/src/modules/dstorage_inflate_cache.rs), [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs)): `512 МБ` на 32 ГБ RAM / `768 МБ` на 48+ ГБ (`VICTORY_INFLATE_CACHE_MB`), работает с обычными буферами и `PAGE_DESTINATION`. За 85 с переиспользует **`4.66–4.87 ГБ` (`46k–60k` попаданий, 24–28% hit rate)** и снижает пик чтения `dstorage` с `23–49 мс` до **`0.7 мс`**.
    - **Объединение GPU-чексумм (`larp #3392`) и `made_host` settle (`#6123`)** ([host.rs](crates/victory-gpu/src/host.rs)) + **батчинг копирования линейных текстур (`#4169`)** ([texture.rs](crates/victory-formats/src/texture.rs)).
@@ -100,13 +108,14 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 6. **Всё из `v64 GOLD` сохранено:** база `v0.10.0` + `PR #482` host/CPU (без DXIL `v27–v52`) + `PR #419` + `larp #3635` (4-поточный detile) + `larp P0-10` + раздельные библиотеки `No-RT` / `DXR RT` + VRAM-политика `83/88` и `BAR 512 / CARD_BUFFERS 1024`.
 
 ### ❌ Проверено и отброшено на честном ABBA
+- Частичный порт host-волны `#498` (E7–E47 без всего монолита и свежего PGO): `-1.38%` FPS и `gt50 1 → 8` в `downtown_cruise` (48 сброшенных хэшей PGO в `victory-recomp` + конкуренция `Part::Wide`/`cs_futex` на CCD0).
 - `VICTORY_UP_QUEUE=0` (`COPY_ON_GRAPHICS` из Sousa RC7): `-2.66%` (гибридный `VICTORY_UP_QUEUE=1` с порогом `256 KiB` в `ReVIctory` быстрее).
 - `NtSetTimerResolution 500 мкс`: `-1.66%` / без выигрыша против штатной 1 мс.
 - AVX2 `safecopy` + `diff_constants`: `+4.5%..+5.6%` регрессия CPU `prep` на Zen 4 + RDNA 4.
 
 ---
 
-## 📊 Бенчмарк `v65.3 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
+## 📊 Бенчмарк `v65.4 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
 
 Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · DXR 1.1 `balanced` · VRS · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
 *(с Async Frame Generation ×2 на экране ~×2 от цифр ниже, в HDR10 HUD-less 49/49 кадров)*:
@@ -115,12 +124,13 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **Волна A:** `v65.2` → **`Wave A`** | 59.06 → **60.19** | 50.55 → **50.74** | 47.00 → **48.99** | 42.52 → **41.70** *(B2: 43.00)* | 49.78 → **50.41** *(+1.25%)* | +2.27 *(motel)* | 0 ошибок |
 | **Волна B:** `Wave A` → **`v65.3 GOLD` (`Wave A+B`)** | 56.49 → **56.69** | 49.34 → **49.54** | 48.87 → **49.24** | 38.66 → **40.93** *(+5.89%)* | 48.34 → **49.10** *(+1.57%)* | 27.18 → **28.13** *(+0.95)* | 18 → **9** *(-50%)* |
+| **П1 (`v65.4`):** `v65.3` → **`v65.4 GOLD` (`#496+#497`)** | 60.25 → **59.94** *(контроль: 60.75)* | 52.22 → **52.30** | 48.75 → **50.49** *(+3.58%)* | 42.28 → **42.14** *(p99 −2.8 мс)* | 50.88 → **51.22** *(контроль: 51.80)* | 31.23 → **31.97** *(+0.74)* | 11 → **9** *(контроль: 1)* |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай архив **`ReVIctory-RU-v65.3-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
+1. Скачай архив **`ReVIctory-RU-v65.4-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5) или собери из исходников.
 2. Запусти **`Victory-Launcher.cmd`** (или **`launcher/Victory-Launcher.cmd`** из репозитория).
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл своей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**.
