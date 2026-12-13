@@ -1079,7 +1079,7 @@ fn prepare_commands_sorts_each_batch_independently() {
             held_us: 0,
         })
     };
-    let cmds = vec![
+    let mut cmds = vec![
         make_read(100, 1),
         make_read(4000, 2),
         make_read(500, 3),
@@ -1088,7 +1088,8 @@ fn prepare_commands_sorts_each_batch_independently() {
         make_read(8000, 5),
         make_status(1),
     ];
-    let prepared = prepare_commands(cmds, true, false);
+    let prepared = prepare_commands(&mut cmds, true, false);
+    assert!(cmds.is_empty());
     let order: Vec<(u64, Option<u64>)> = prepared
         .iter()
         .map(|(rel, c)| match c {
@@ -1130,5 +1131,33 @@ fn submitted_entries_tracks_lifecycle() {
     let j2 = l.start().unwrap();
     l.finish(&j2, Ok(()));
     assert_eq!(shared.submitted_entries.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn submit_reuses_the_pending_buffer_and_keeps_read_order() {
+    let mut l = lanes(STAGING);
+    l.lanes.insert(1, Lane::new(0, 8));
+    let pending = &mut l.lanes.get_mut(&1).unwrap().unsubmitted;
+    pending.reserve(4);
+    let capacity = pending.capacity();
+    let allocation = pending.as_ptr();
+
+    for tags in [0..4, 4..8, 8..8] {
+        let count = tags.len();
+        let pending = &mut l.lanes.get_mut(&1).unwrap().unsubmitted;
+        for tag in tags {
+            let mut r = request(0, std::ptr::null_mut(), 16, std::ptr::null(), 0, 16);
+            r.tag = tag as u64;
+            pending.push(Command::Read(Read { request: r, note: Note::default() }));
+        }
+        assert_eq!(l.submit(1, false), count);
+        let pending = &l.lanes[&1].unsubmitted;
+        assert!(pending.is_empty());
+        assert_eq!(pending.capacity(), capacity);
+        assert_eq!(pending.as_ptr(), allocation);
+    }
+
+    let reads: Vec<_> = l.lanes[&1].reads.iter().map(|(seq, read)| (*seq, read.request.tag)).collect();
+    assert_eq!(reads, (0..8).map(|id| (id, id)).collect::<Vec<_>>());
 }
 

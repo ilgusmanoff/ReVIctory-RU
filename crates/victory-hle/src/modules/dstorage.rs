@@ -1332,12 +1332,14 @@ impl Lanes {
     /// oldest batch and numbered below that batch's status entry.
     #[cfg(test)]
     fn submit(&mut self, id: u64, early: bool) -> usize {
-        let commands: Vec<Command> = match self.lanes.get_mut(&id) {
-            Some(lane) => lane.unsubmitted.drain(..).collect(),
-            None => return 0,
+        let Some(lane) = self.lanes.get_mut(&id) else {
+            return 0;
         };
-        trace_batch(id, &commands, early);
-        let prepared = prepare_commands(commands, self.oldest, early);
+        if lane.unsubmitted.is_empty() {
+            return 0;
+        }
+        trace_batch(id, &lane.unsubmitted, early);
+        let prepared = prepare_commands(&mut lane.unsubmitted, self.oldest, early);
         self.submit_prepared(id, prepared)
     }
 
@@ -1389,9 +1391,9 @@ impl Lanes {
 /// status failure reporting preserves exact enqueue order), records submission
 /// notes, and sorts each batch's reads costliest-first when `oldest`
 /// scheduling is active.
-fn prepare_commands(commands: Vec<Command>, oldest: bool, early: bool) -> Vec<(u64, Command)> {
+fn prepare_commands(commands: &mut Vec<Command>, oldest: bool, early: bool) -> Vec<(u64, Command)> {
     let mut indexed: Vec<(u64, Command)> = commands
-        .into_iter()
+        .drain(..)
         .enumerate()
         .map(|(i, mut c)| {
             if let Command::Read(read) = &mut c {
@@ -1917,20 +1919,27 @@ fn half_submits() -> bool {
 }
 
 /// Submits a drained batch of commands: prepares and sorts them outside the
-/// global scheduler lock, appends them under the lock, then wakes idle workers
-/// after releasing the lock.
-fn submit_commands(scheduler: &Scheduler, id: u64, commands: Vec<Command>, early: bool) {
+/// global scheduler lock, appends them under the lock, wakes idle workers
+/// after releasing the lock, and returns the empty `Vec` allocation back to
+/// `q.unsubmitted` when the queue has no larger buffer yet (#484 + #500).
+fn submit_commands(scheduler: &Scheduler, q: &Queue, mut commands: Vec<Command>, early: bool) {
     if commands.is_empty() {
         return;
     }
-    trace_batch(id, &commands, early);
-    let prepared = prepare_commands(commands, order_oldest(), early);
+    trace_batch(q.id, &commands, early);
+    let prepared = prepare_commands(&mut commands, order_oldest(), early);
     let (added, idle) = {
         let mut lanes = scheduler.lock();
-        let added = lanes.submit_prepared(id, prepared);
+        let added = lanes.submit_prepared(q.id, prepared);
         (added, IDLE_WORKERS.load(Ordering::Relaxed))
     };
     wake(scheduler, added, idle);
+    if commands.capacity() > 0 && !q.shared.closed.load(Ordering::Relaxed) {
+        let mut pending = q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.0.is_empty() && pending.0.capacity() < commands.capacity() {
+            pending.0 = commands;
+        }
+    }
 }
 
 /// Adds a command to the queue; blocks while the queue is full. A queue
@@ -1960,7 +1969,7 @@ fn queue(this: QueueRef, command: Command) {
             if half_submits() && q.auto_submit && pending.0.len() >= half_limit {
                 let commands = std::mem::take(&mut pending.0);
                 drop(pending);
-                submit_commands(scheduler, q.id, commands, true);
+                submit_commands(scheduler, q, commands, true);
             }
             return;
         }
@@ -1972,7 +1981,7 @@ fn queue(this: QueueRef, command: Command) {
             );
             let commands = std::mem::take(&mut pending.0);
             drop(pending);
-            submit_commands(scheduler, q.id, commands, true);
+            submit_commands(scheduler, q, commands, true);
             continue;
         }
         let unsubmitted_len = pending.0.len();
@@ -2007,10 +2016,13 @@ extern "system" fn submit(this: QueueRef) {
     };
     let commands = {
         let mut pending = q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.0.is_empty() {
+            return;
+        }
         std::mem::take(&mut pending.0)
     };
     tracing::debug!(commands = commands.len(), "dstorage: submit");
-    submit_commands(scheduler, q.id, commands, false);
+    submit_commands(scheduler, q, commands, false);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
