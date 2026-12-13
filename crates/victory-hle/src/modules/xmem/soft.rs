@@ -824,17 +824,7 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     count(14, changed.iter().filter(|c| c.2.is_some()).count() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
     // addresses told at once, as their guards' lock is waited for each time.
-    {
-        let mut shown = super::shown_mut();
-        for (at, old, new) in &changed {
-            if let Some(old) = old {
-                shown.forget(*at, PAGE, old);
-            }
-            if let Some(new) = new {
-                shown.note(*at, PAGE, new);
-            }
-        }
-    }
+    super::shown_update_batch(&changed);
     let all_runs = runs(changed.iter().map(|c| c.0));
     let shown = runs(changed.iter().filter(|c| c.2.is_some()).map(|c| c.0));
     let unmapped_bytes: Vec<(usize, usize)> = all_runs.iter().map(|&(at, n)| (at, n * PAGE)).collect();
@@ -1232,17 +1222,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
         at.sort_unstable();
         at.into_iter()
     });
-    {
-        let mut shown_map = super::shown_mut();
-        for (at, old, new) in &changed {
-            if let Some(old) = old {
-                shown_map.forget(*at, PAGE, old);
-            }
-            if let Some(new) = new {
-                shown_map.note(*at, PAGE, new);
-            }
-        }
-    }
+    super::shown_update_batch(&changed);
     let unmapped_bytes: Vec<(usize, usize)> = all_runs.iter().map(|&(at, n)| (at, n * PAGE)).collect();
     let views_batch: Vec<(usize, usize, usize, u64)> = changed
         .into_iter()
@@ -1394,7 +1374,7 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
         if e.own {
             physical.holes.insert(at, PAGE);
         }
-        super::shown_mut().forget(at, PAGE, &e.slice);
+        super::shown_forget(at, PAGE, &e.slice);
         victory_gpu::title_memory_unmapping(at, PAGE);
     }
 }
@@ -1582,63 +1562,131 @@ impl Behind {
 static COMING_SLICES_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static COMING_SLICES_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Lock-free counting filter in front of [`COMING_SLICES`] so refresh workers
-/// avoid locking `COMING_SLICES` (especially while holding `TABLE.read()`) on
-/// the ~99% of slices not currently being decompressed by DirectStorage.
-const COMING_BLOOM_LEN: usize = 256;
+/// avoid locking any shard on slices not currently being decompressed. Sized at
+/// 4096 entries (16 KiB) so even 150+ concurrently in-flight slices keep the
+/// false-positive rate under ~4% instead of ~44% at 256.
+const COMING_BLOOM_LEN: usize = 4096;
 const COMING_BLOOM_MASK: usize = COMING_BLOOM_LEN - 1;
 static COMING_SLICE_BLOOM: [std::sync::atomic::AtomicU32; COMING_BLOOM_LEN] =
     [const { std::sync::atomic::AtomicU32::new(0) }; COMING_BLOOM_LEN];
-static COMING_SLICES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), u32>>> =
-    std::sync::LazyLock::new(Default::default);
+
+const COMING_SLICE_SHARDS: usize = 64;
+const COMING_SLICE_SHARD_MASK: usize = COMING_SLICE_SHARDS - 1;
+
+type ComingSliceMap = std::collections::HashMap<
+    (usize, usize),
+    u32,
+    std::hash::BuildHasherDefault<super::KeyHash>,
+>;
+
+#[repr(align(64))]
+struct ComingSliceShard(std::sync::Mutex<ComingSliceMap>);
+
+static COMING_SLICES: std::sync::LazyLock<[ComingSliceShard; COMING_SLICE_SHARDS]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|_| ComingSliceShard(std::sync::Mutex::new(ComingSliceMap::default())))
+    });
 
 #[inline]
 fn coming_bloom_idx(section_handle: usize, index: usize) -> usize {
-    ((section_handle >> 4) ^ index.wrapping_mul(0x9e37)) & COMING_BLOOM_MASK
+    let h = ((section_handle >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 16)) as usize) & COMING_BLOOM_MASK
+}
+
+#[inline]
+fn coming_slice_shard(section_handle: usize, index: usize) -> usize {
+    // 16 consecutive 64 KiB slices (1 MiB) map to the same shard so contiguous
+    // DirectStorage writes acquire 1-2 shard locks while spreading concurrent
+    // workers across 64 cache lines.
+    let h = (section_handle >> 4).wrapping_mul(0x9e37_79b9) ^ (index >> 4).wrapping_mul(0x85eb_ca6b);
+    (h ^ (h >> 16)) & COMING_SLICE_SHARD_MASK
+}
+
+enum GuardedSlices {
+    Empty,
+    One((usize, usize)),
+    Many(Vec<(usize, usize)>),
 }
 
 pub(crate) struct ComingGuard {
     _gpu: Option<victory_gpu::Coming>,
-    slices: Vec<(usize, usize)>,
+    slices: GuardedSlices,
+}
+
+#[inline]
+fn unguard_slice_in(active: &mut ComingSliceMap, key: (usize, usize)) {
+    if let Some(n) = active.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            active.remove(&key);
+            COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_sub(1, Ordering::Release);
+            COMING_SLICES_ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for ComingGuard {
     fn drop(&mut self) {
-        if self.slices.is_empty() {
-            return;
-        }
-        let mut active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-        for key in &self.slices {
-            if let Some(n) = active.get_mut(key) {
-                *n -= 1;
-                if *n == 0 {
-                    active.remove(key);
-                    COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_sub(1, Ordering::Release);
-                    COMING_SLICES_ACTIVE.fetch_sub(1, Ordering::Release);
+        match &self.slices {
+            GuardedSlices::Empty => {}
+            &GuardedSlices::One(key) => {
+                let shard = coming_slice_shard(key.0, key.1);
+                let mut active = COMING_SLICES[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+                unguard_slice_in(&mut active, key);
+            }
+            GuardedSlices::Many(keys) => {
+                let mut held: Option<(usize, std::sync::MutexGuard<'static, ComingSliceMap>)> = None;
+                for &key in keys {
+                    let shard = coming_slice_shard(key.0, key.1);
+                    if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+                        drop(held.take());
+                        held = Some((shard, COMING_SLICES[shard].0.lock().unwrap_or_else(|e| e.into_inner())));
+                    }
+                    unguard_slice_in(&mut held.as_mut().unwrap().1, key);
                 }
             }
         }
     }
 }
 
-fn guard_slices(slices: &[Option<Slice>]) -> Vec<(usize, usize)> {
-    let keys: Vec<(usize, usize)> = slices
-        .iter()
-        .flatten()
-        .map(|s| (s.section.handle as usize, s.index))
-        .collect();
-    if !keys.is_empty() {
-        let mut active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-        for &key in &keys {
-            let entry = active.entry(key).or_insert(0);
-            if *entry == 0 {
-                COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_add(1, Ordering::AcqRel);
-                COMING_SLICES_ACTIVE.fetch_add(1, Ordering::Release);
-            }
-            *entry += 1;
+#[inline]
+fn guard_slice_in(active: &mut ComingSliceMap, key: (usize, usize)) {
+    let entry = active.entry(key).or_insert(0);
+    if *entry == 0 {
+        COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_add(1, Ordering::AcqRel);
+        COMING_SLICES_ACTIVE.fetch_add(1, Ordering::Release);
+    }
+    *entry += 1;
+}
+
+fn guard_slices(slices: &[Option<Slice>]) -> GuardedSlices {
+    let mut stored = GuardedSlices::Empty;
+    let mut held: Option<(usize, std::sync::MutexGuard<'static, ComingSliceMap>)> = None;
+    let mut any = false;
+    for slice in slices.iter().flatten() {
+        let key = (slice.section.handle as usize, slice.index);
+        let shard = coming_slice_shard(key.0, key.1);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, COMING_SLICES[shard].0.lock().unwrap_or_else(|e| e.into_inner())));
         }
+        guard_slice_in(&mut held.as_mut().unwrap().1, key);
+        any = true;
+        stored = match stored {
+            GuardedSlices::Empty => GuardedSlices::One(key),
+            GuardedSlices::One(k0) => GuardedSlices::Many(vec![k0, key]),
+            GuardedSlices::Many(mut v) => {
+                v.push(key);
+                GuardedSlices::Many(v)
+            }
+        };
+    }
+    drop(held);
+    if any {
         COMING_SLICES_SEQ.fetch_add(1, Ordering::AcqRel);
     }
-    keys
+    stored
 }
 
 #[inline]
@@ -1649,10 +1697,34 @@ fn slice_coming(section_handle: usize, index: usize) -> bool {
     if COMING_SLICE_BLOOM[coming_bloom_idx(section_handle, index)].load(Ordering::Acquire) == 0 {
         return false;
     }
-    COMING_SLICES
+    let shard = coming_slice_shard(section_handle, index);
+    COMING_SLICES[shard]
+        .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&(section_handle, index))
+}
+
+/// Checks whether any key in `keys` is currently in [`COMING_SLICES`],
+/// filtering per key with [`COMING_SLICE_BLOOM`] and caching the held shard
+/// lock across adjacent keys in the same shard.
+#[inline]
+fn any_slice_coming(keys: &[(usize, usize)]) -> bool {
+    let mut held: Option<(usize, std::sync::MutexGuard<'static, ComingSliceMap>)> = None;
+    for &key in keys {
+        if COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let shard = coming_slice_shard(key.0, key.1);
+        if held.as_ref().is_none_or(|(s, _)| *s != shard) {
+            drop(held.take());
+            held = Some((shard, COMING_SLICES[shard].0.lock().unwrap_or_else(|e| e.into_inner())));
+        }
+        if held.as_ref().unwrap().1.contains_key(&key) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The addresses `slices` show at (from `within` on, `len` bytes) marked as
@@ -1698,7 +1770,7 @@ pub(super) fn coming_into(pages: &[usize], offset: usize, len: usize) -> ComingG
 /// as incoming so concurrent texture detiling cannot read half-written blocks.
 pub(super) fn coming_for_address(at: usize, len: usize) -> ComingGuard {
     if len == 0 {
-        return ComingGuard { _gpu: None, slices: Vec::new() };
+        return ComingGuard { _gpu: None, slices: GuardedSlices::Empty };
     }
     let mut ranges = vec![(at, len)];
     let mut slices = Vec::new();
@@ -1753,10 +1825,7 @@ fn told_mapped(at: usize, n: usize) {
             slices.extend(table.range(lo..hi).map(|(_, e)| e.slice.clone()));
             true
         });
-        let others: Vec<usize> = {
-            let shown = super::SHOWN.read().unwrap_or_else(|e| e.into_inner());
-            slices.iter().flat_map(|s| shown.at(s)).map(|s| s.0).collect()
-        };
+        let others = super::shown_addrs_for_slices(&slices);
         let busy = others
             .iter()
             .copied()
@@ -2297,10 +2366,7 @@ fn read_write_run_with(
                 };
                 if abort_coming {
                     let slice_key = (handle, s.index);
-                    if check_coming
-                        && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
-                        && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
-                    {
+                    if check_coming && slice_coming(slice_key.0, slice_key.1) {
                         tls_raced = true;
                         return;
                     }
@@ -2347,13 +2413,7 @@ fn read_write_run_with(
             let raced_coming = abort_coming
                 && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
                 && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
-                && read_keys
-                    .iter()
-                    .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
-                && {
-                    let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-                    read_keys.iter().any(|k| active.contains_key(k))
-                };
+                && any_slice_coming(&read_keys);
             if raced_coming {
                 victory_gpu::title_memory_coming_raced(title, len);
                 return victory_gpu::SOFT_BATCH_ABORTED;
@@ -2459,13 +2519,7 @@ fn read_write_run_with(
             !stopped && expected_page >= hi
         });
 
-        if abort_coming
-            && !suspect_coming.is_empty()
-            && {
-                let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-                suspect_coming.iter().any(|k| active.contains_key(k))
-            }
-        {
+        if abort_coming && !suspect_coming.is_empty() && any_slice_coming(&suspect_coming) {
             ops.clear();
             sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
@@ -2521,13 +2575,7 @@ fn read_write_run_with(
         let raced_coming = abort_coming
             && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
             && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
-            && read_keys
-                .iter()
-                .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
-            && {
-                let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-                read_keys.iter().any(|k| active.contains_key(k))
-            };
+            && any_slice_coming(&read_keys);
         if raced_coming {
             sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
@@ -2700,10 +2748,7 @@ fn visit_read_run_with(
                 };
                 if abort_coming {
                     let slice_key = (handle, s.index);
-                    if check_coming
-                        && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
-                        && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
-                    {
+                    if check_coming && slice_coming(slice_key.0, slice_key.1) {
                         tls_raced = true;
                         return;
                     }
@@ -2742,13 +2787,7 @@ fn visit_read_run_with(
             let raced_coming = abort_coming
                 && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
                 && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
-                && read_keys
-                    .iter()
-                    .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
-                && {
-                    let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-                    read_keys.iter().any(|k| active.contains_key(k))
-                };
+                && any_slice_coming(&read_keys);
             if raced_coming
                 || !tls_shards[..tls_shard_n]
                     .iter()
@@ -2848,13 +2887,7 @@ fn visit_read_run_with(
         !stopped && expected_page >= hi
     });
 
-    if abort_coming
-        && !suspect_coming.is_empty()
-        && {
-            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-            suspect_coming.iter().any(|k| active.contains_key(k))
-        }
-    {
+    if abort_coming && !suspect_coming.is_empty() && any_slice_coming(&suspect_coming) {
         ops.clear();
         sections.clear();
         victory_gpu::title_memory_coming_raced(title, len);
@@ -2894,13 +2927,7 @@ fn visit_read_run_with(
     let raced_coming = abort_coming
         && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
         && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
-        && read_keys
-            .iter()
-            .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
-        && {
-            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-            read_keys.iter().any(|k| active.contains_key(k))
-        };
+        && any_slice_coming(&read_keys);
     if raced_coming {
         victory_gpu::title_memory_coming_raced(title, len);
         return victory_gpu::SOFT_BATCH_ABORTED;
