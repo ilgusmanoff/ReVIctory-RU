@@ -1940,20 +1940,27 @@ pub(crate) enum UiPart {
     Pixel,
 }
 
-/// The UI composite's programs, by the names in their containers (or known
-/// 16-hex content hashes from `larp-amd 4.7`).
-const UI_COMPOSITE: [(&str, &[u8], UiPart); 2] = [
+/// The UI composite's programs, by the names in their containers.
+const UI_COMPOSITE: [(&str, &[u8], UiPart); 4] = [
+    // SDR UI composite (DXGI_FORMAT_R8G8B8A8_UNORM = 28)
     ("vertex", b"sga_dr_vs_pos_color_tex", UiPart::Vertex),
     ("pixel", b"default_ps_tex", UiPart::Pixel),
+    // HDR10 UI composite (DXGI_FORMAT_R10G10B10A2_UNORM = 24, PQ/BT.2020):
+    // composites the SDR UI over the already-tonemapped ACES HDR10 backbuffer.
+    // (NOT `PS_BlitHDRACES` `8652ce3974dde3c4`/`76cf21306691cd0c`, which writes
+    // the 3D scene itself into the backbuffer — capturing before it feeds FFX a
+    // stale frame N-3 so 100% of the screen is treated as static HUD!)
+    ("vertex", b"VS_Blit_8e9c2e8a", UiPart::Vertex),
+    ("pixel", b"PS_BlitUISDRToBackbuffer", UiPart::Pixel),
 ];
 
 const UI_COMPOSITE_HASHES: [(&str, &str, UiPart); 4] = [
     // SDR UI composite (DXGI_FORMAT_R8G8B8A8_UNORM = 28)
     ("vertex", "0602c2384acbb3b2", UiPart::Vertex),
     ("pixel", "a78d088fa55aa495", UiPart::Pixel),
-    // HDR10 UI composite (DXGI_FORMAT_R10G10B10A2_UNORM = 24, PQ/BT.2020)
-    ("vertex", "8652ce3974dde3c4", UiPart::Vertex),
-    ("pixel", "76cf21306691cd0c", UiPart::Pixel),
+    // HDR10 UI composite (`VS_Blit_8e9c2e8a_Wrapped` + `PS_BlitUISDRToBackbuffer_8e9c2e8a_Wrapped`)
+    ("vertex", "88f437208de70cbf", UiPart::Vertex),
+    ("pixel", "6cf64d35bc433830", UiPart::Pixel),
 ];
 
 fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
@@ -2329,8 +2336,14 @@ mod tests {
         assert_eq!(ui_part_of("compute", &container("default_ps_tex")), None);
         assert_eq!(ui_part_by_hash("vertex", "0602c2384acbb3b2"), Some(UiPart::Vertex));
         assert_eq!(ui_part_by_hash("pixel", "a78d088fa55aa495"), Some(UiPart::Pixel));
-        assert_eq!(ui_part_by_hash("vertex", "8652ce3974dde3c4"), Some(UiPart::Vertex));
-        assert_eq!(ui_part_by_hash("pixel", "76cf21306691cd0c"), Some(UiPart::Pixel));
+        assert_eq!(ui_part_by_hash("vertex", "88f437208de70cbf"), Some(UiPart::Vertex));
+        assert_eq!(ui_part_by_hash("pixel", "6cf64d35bc433830"), Some(UiPart::Pixel));
+        assert_eq!(ui_part_of("vertex", &container("VS_Blit_8e9c2e8a_Wrapped")), Some(UiPart::Vertex));
+        assert_eq!(ui_part_of("pixel", &container("PS_BlitUISDRToBackbuffer_8e9c2e8a_Wrapped")), Some(UiPart::Pixel));
+        // Must NEVER match `PS_BlitHDRACES` (scene tonemap blit before scene is in backbuffer).
+        assert_eq!(ui_part_by_hash("vertex", "8652ce3974dde3c4"), None);
+        assert_eq!(ui_part_by_hash("pixel", "76cf21306691cd0c"), None);
+        assert_eq!(ui_part_of("pixel", &container("PS_BlitHDRACES_8811c139_Wrapped")), None);
         assert_eq!(ui_part_by_hash("pixel", "0602c2384acbb3b2"), None);
         assert!(hudless_switch(None) && hudless_switch(Some("1")) && !hudless_switch(Some(" 0")));
     }
