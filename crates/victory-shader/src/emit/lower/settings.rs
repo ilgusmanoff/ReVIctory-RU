@@ -188,12 +188,13 @@ pub fn host_settings() -> [u32; 5] {
         super::super::shader::view_heap_limit(),
         super::super::shader::raw_views(),
         host_key(),
-        u32::from(heap_first_lane()),
+        u32::from(heap_first_lane()) | (u32::from(keep_first_lane()) << 1),
     ]
 }
 
 pub(super) static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub(super) static HOST_HW_BVH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -285,6 +286,33 @@ pub fn set_host_amd(on: bool) {
 /// Whether the host GPU was detected as an AMD adapter (`0x1002`).
 pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU is an AMD RDNA 2 / RX 6000 adapter
+/// (`0x73A0..=0x743F`). RDNA 2 drivers page-fault if `fold_uniform_wave_reads`
+/// strips `waveReadLaneFirst` ahead of pixel-shader heap handles (larp-amd 9fc9808c),
+/// whereas RDNA 3/4 benefit from folding uniform wave reads.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU was detected as AMD RDNA 2 (RX 6000).
+pub fn host_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `fold_uniform_wave_reads` preserves `waveReadLaneFirst` on pixel shaders
+/// (`VICTORY_KEEP_FIRST_LANE=1/0`; defaults to `host_rdna2()`).
+pub fn keep_first_lane() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        match std::env::var("VICTORY_KEEP_FIRST_LANE").ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(host_rdna2)
 }
 
 /// Whether a heap index without the non-uniform mark is read as one value for

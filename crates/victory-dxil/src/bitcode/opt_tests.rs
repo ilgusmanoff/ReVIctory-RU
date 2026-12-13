@@ -2681,3 +2681,172 @@ fn cap_heap_handle_hoist_prevents_block0_flood_on_pixel_shaders() {
         "capped pixel shaders must not flood Block 0 when total_heap_handles > 10"
     );
 }
+
+#[test]
+fn branch_on_plain_conditions_flips_negated_branch() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let void_ty = m.void();
+    let bar_ty = m.func_ty(void_ty, vec![i32t, i32t]);
+    let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+    let entry = m.new_block();
+    let a = m.new_block();
+    let b = m.new_block();
+    let exit = m.new_block();
+    let (k93, k80, k0, k1, t_true) = (m.i32(93), m.i32(80), m.i32(0), m.i32(1), m.bool(true));
+    let x = m.call(entry, tid_fn, vec![k93, k0]);
+    let cond = m.cmp(entry, pred::NE, x, k0);
+    let neg = m.bin(entry, Bin::Xor, cond, t_true);
+    m.terminate(entry, Term::CondBr(neg, a, b));
+    m.call(a, bar_fn, vec![k80, k1]);
+    m.terminate(a, Term::Br(exit));
+    m.terminate(b, Term::Br(exit));
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(FOLD | DEAD);
+    assert!(
+        matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cond && t == b && f == a),
+        "negated conditional branch must flip onto the plain condition with swapped targets: {:?}",
+        m.blocks[entry].term
+    );
+}
+
+/// Helper for `thread()` tests: `count == 0` skips the first search with -1,
+/// the join checks `record != -1`, and the "found" side tests `count == 0` again.
+fn build_thread_search(second_on_same_test: bool) -> (Module, [usize; 4]) {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let void_ty = m.void();
+    let bar_ty = m.func_ty(void_ty, vec![i32t, i32t]);
+    let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+    let [entry, skip, search, join, body, skip2, work, exit] = [(); 8].map(|_| m.new_block());
+    let (op_tid, op_bar, zero, one, seven, none) = (
+        m.i32(93),
+        m.i32(80),
+        m.i32(0),
+        m.i32(1),
+        m.i32(7),
+        m.i32(u32::MAX),
+    );
+    let count = m.call(entry, tid_fn, vec![op_tid, zero]);
+    let empty = m.cmp(entry, pred::EQ, count, zero);
+    m.terminate(entry, Term::CondBr(empty, skip, search));
+    m.terminate(skip, Term::Br(join));
+    let found = m.bin(search, Bin::Add, count, one);
+    m.terminate(search, Term::Br(join));
+    let record = m.phi(join, i32t);
+    m.set_phi(record, vec![(none, skip), (found, search)]);
+    let some = m.cmp(join, pred::NE, none, record);
+    m.terminate(join, Term::CondBr(some, body, exit));
+    let again = if second_on_same_test {
+        empty
+    } else {
+        m.cmp(body, pred::EQ, count, seven)
+    };
+    m.bin(body, Bin::Add, record, one);
+    m.terminate(body, Term::CondBr(again, skip2, work));
+    m.terminate(skip2, Term::Br(exit));
+    m.call(work, bar_fn, vec![op_bar, one]);
+    m.terminate(work, Term::Br(exit));
+    m.terminate(exit, Term::Ret);
+    (m, [skip, body, work, exit])
+}
+
+#[test]
+fn thread_folds_repeated_test_behind_not_found_join_when_enabled() {
+    let (mut m, [skip, body, work, exit]) = build_thread_search(true);
+    m.thread_repeated_branches = true;
+    m.optimise(FOLD | FACTS);
+    assert!(
+        matches!(m.blocks[skip].term, Some(Term::Br(to)) if to == exit),
+        "skip edge must thread straight to exit: {:?}",
+        m.blocks[skip].term
+    );
+    let body_has_barrier = m.blocks[body].body.iter().any(|&id| {
+        matches!(
+            &m.insts[id as usize].op,
+            Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"
+        )
+    });
+    assert!(
+        matches!(m.blocks[body].term, Some(Term::Br(to)) if to == work)
+            || (matches!(m.blocks[body].term, Some(Term::Br(to)) if to == exit) && body_has_barrier),
+        "repeated test must fold to the work branch (or merge work into body): term={:?}, has_barrier={body_has_barrier}",
+        m.blocks[body].term
+    );
+}
+
+#[test]
+fn thread_leaves_repeated_test_alone_when_disabled() {
+    let (mut m, [_, body, ..]) = build_thread_search(true);
+    m.thread_repeated_branches = false;
+    m.optimise(FOLD | FACTS);
+    assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
+}
+
+#[test]
+fn thread_leaves_unrelated_second_test_alone() {
+    let (mut m, [skip, body, ..]) = build_thread_search(false);
+    let (unchanged, _) = build_thread_search(false);
+    m.thread_repeated_branches = true;
+    m.optimise(FOLD | FACTS);
+    assert!(matches!(
+        (m.blocks[skip].term, unchanged.blocks[skip].term),
+        (Some(Term::Br(a)), Some(Term::Br(b))) if a == b
+    ));
+    assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
+}
+
+#[test]
+fn keep_first_lane_preserves_uniform_wave_read_lane_first() {
+    let build = |keep: bool| {
+        let mut m = Module::default();
+        m.keep_first_lane = keep;
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+        let rlf_fn = m.function("dx.op.waveReadLaneFirst.i32", gid_ty, Some(Attr::NoUnwind), false);
+        let i1t = m.int(1);
+        let ch_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let ch_fn = m.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+        let bar_ty = m.func_ty(void, vec![i32t, i32t]);
+        let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+        let entry = m.new_block();
+        let (k0, k5, k94, k118, k218, k80, b_false) = (
+            m.i32(0),
+            m.i32(5),
+            m.i32(94),
+            m.i32(118),
+            m.i32(218),
+            m.i32(80),
+            m.bool(false),
+        );
+        let gid = m.call(entry, gid_fn, vec![k94, k0]);
+        let scaled = m.bin(entry, Bin::Shl, gid, k5);
+        let rd = m.call(entry, rlf_fn, vec![k118, scaled]);
+        let _h = m.call(entry, ch_fn, vec![k218, rd, b_false, b_false]);
+        m.call(entry, bar_fn, vec![k80, rd]);
+        m.terminate(entry, Term::Ret);
+        m.optimise(FOLD | DEAD);
+        m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    &m.insts[id as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                )
+            })
+            .count()
+    };
+    assert_eq!(build(false), 0, "default should fold uniform waveReadLaneFirst");
+    assert_eq!(build(true), 1, "keep_first_lane must preserve uniform waveReadLaneFirst");
+}

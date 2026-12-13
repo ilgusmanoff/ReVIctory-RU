@@ -1795,11 +1795,14 @@ fn create() -> windows::core::Result<Host> {
                 let name = String::from_utf16_lossy(&desc.Description);
                 let vram_mb = (desc.DedicatedVideoMemory as u64) >> 20;
                 DEDICATED_VRAM_MB.store(vram_mb, Ordering::Relaxed);
+                let rdna2 = desc.VendorId == 0x1002 && matches!(desc.DeviceId, 0x73A0..=0x743F);
+                victory_shader::emit::set_host_rdna2(rdna2);
                 tracing::info!(
                     adapter = name.trim_end_matches('\0'),
                     vendor = format_args!("{:#06x}", desc.VendorId),
                     device = format_args!("{:#06x}", desc.DeviceId),
                     vram_mb,
+                    rdna2,
                     "host D3D12 adapter"
                 );
             }

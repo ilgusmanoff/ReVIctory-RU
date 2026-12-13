@@ -987,6 +987,8 @@ impl Shader {
             self.m.threads = self.threads;
             self.m.wave_size = self.wave_size;
             self.m.cap_heap_handle_hoist = self.pixel;
+            self.m.thread_repeated_branches = super::lower::host_amd();
+            self.m.keep_first_lane = self.pixel && super::lower::keep_first_lane();
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

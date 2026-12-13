@@ -59,10 +59,10 @@ pub use lds_gs::{lds_bounds_forced, lds_bounds_on};
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
-    host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
-    nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, set_host_amd, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
-    with_pixel_mask,
+    host_max_wave, host_native_fp16, host_nvidia, host_rdna2, host_settings, hw_bvh_switch,
+    keep_first_lane, legacy_mul_key, nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane,
+    set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
+    set_host_rdna, set_host_rdna2, set_thread_max_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
@@ -146,6 +146,9 @@ pub(crate) struct Lowered {
     /// ([`valu::Lower::rcp_rounded`]).
     #[cfg(test)]
     pub rcp_corrections: u32,
+    /// Number of global float atomic min/max CAS loops emitted (`larp #6235`).
+    #[cfg(test)]
+    pub float_atomic_cas_loops: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -696,6 +699,8 @@ struct Lower<'a> {
     /// Who reads each value, built on the first reciprocal correction question
     /// ([`valu::Lower::rcp_quantized`]).
     rcp_readers: Option<valu::RcpReaders>,
+    #[cfg(test)]
+    float_atomic_cas_loops: u32,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1396,6 +1401,8 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             rq_slot_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
+            #[cfg(test)]
+            float_atomic_cas_loops: 0,
         }
     }
 
@@ -2186,6 +2193,10 @@ impl<'a> Lower<'a> {
                     i = next;
                     continue;
                 }
+                if let Some(next) = self.try_float_atomic_batch(b, i)? {
+                    i = next;
+                    continue;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -2232,6 +2243,8 @@ impl<'a> Lower<'a> {
             pure_reads: self.s.m.pure_reads.len() as u32,
             #[cfg(test)]
             rcp_corrections: self.s.rcp_corrections,
+            #[cfg(test)]
+            float_atomic_cas_loops: self.float_atomic_cas_loops,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

@@ -272,6 +272,13 @@ pub struct Module {
     /// on RDNA and suffer severe SGPR-to-VGPR spills when dozens of handles
     /// stay live from Block 0).
     pub cap_heap_handle_hoist: bool,
+    /// Enable [`Module::thread`] repeated-branch folding behind "not found"
+    /// (`-1`) joins during [`Module::optimise`] (AMD hosts, larp-amd PR #1026).
+    pub thread_repeated_branches: bool,
+    /// Preserve `dx.op.waveReadLaneFirst.*` calls on wave-uniform values during
+    /// `fold_uniform_wave_reads` (AMD pixel shaders with `heap_first_lane`,
+    /// larp-amd 9fc9808c).
+    pub keep_first_lane: bool,
     /// [`Module::nonfinite`], made once the joins are complete.
     nonfinite_cache: Option<Vec<bool>>,
 }

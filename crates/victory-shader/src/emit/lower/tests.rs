@@ -961,3 +961,49 @@ fn first_thread_constant_lds_init_lowers_and_validates() {
         v.validate(&mut s.dxil).expect("first_thread_init DXIL validates");
     }
 }
+
+#[test]
+fn global_float_atomic_batch_collapses_cas_loops_and_validates() {
+    use super::super::validator::Validator;
+    let build = |separate: bool, wave64: bool| {
+        // v1..v4 <- s0..s3 (root constants: v[1:2] = 64-bit address, v3/v4 = float operands)
+        let mut words: Vec<u32> = (0..4u32).map(|i| 0x7E00_0200 | ((i + 1) << 17) | i).collect();
+        for (op, off, src) in [
+            (63u32, 4u32, 4u32),
+            (64, 8, 4),
+            (63, 12, 4),
+            (64, 16, 4),
+            (64, 12, 3),
+        ] {
+            if separate {
+                words.push(0x7E08_0203u32); // v_mov_b32 v4, s3 (breaks consecutive run)
+            }
+            words.push((0x37 << 26) | (op << 18) | (2 << 14) | off);
+            words.push((125 << 16) | (src << 8) | 1);
+        }
+        words.push(S_ENDPGM);
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        lower_wave(&words, vec![constants], vec![], wave64).expect("global float atomic lowers")
+    };
+    for wave64 in [false, true] {
+        let mut single = build(true, wave64);
+        let mut batch = build(false, wave64);
+        assert_eq!(single.float_atomic_cas_loops, 5);
+        assert_eq!(batch.float_atomic_cas_loops, 1);
+        assert!(
+            batch.dxil.len() < single.dxil.len(),
+            "batched DXIL should be smaller ({} vs {})",
+            batch.dxil.len(),
+            single.dxil.len()
+        );
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+            v.validate(&mut single.dxil)
+                .expect("unbatched global float atomic DXIL validates");
+            v.validate(&mut batch.dxil)
+                .expect("batched global float atomic DXIL validates");
+        }
+    }
+}
