@@ -257,7 +257,7 @@ function Load-Config($hw) {
     if (-not $cfg) {
         $prof = if ($hw.IsUltrawide) { 'ultrawide' } elseif ($hw.ScreenWidth -ge 3840) { 'tv4k' } elseif ($hw.ScreenWidth -ge 2560) { '2k' } else { '1080p' }
         $cfg = [pscustomobject]@{
-            ConfigVersion  = 54
+            ConfigVersion  = 55
             GameExe        = (AutoFind-GameExe)
             DisplayProfile = $prof
             Upscaler       = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
@@ -301,8 +301,8 @@ function Load-Config($hw) {
             $cfg | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
         }
     }
-    if ([int]$cfg.ConfigVersion -lt 54) {
-        # Auto-migrate stale configs (keep RDNA 3 on native FSR 3.1 without glare; 24GB 2K -> 0.85 + ultra LOD, HDR off on non-UW)
+    if ([int]$cfg.ConfigVersion -lt 55) {
+        # Auto-migrate stale configs (keep RDNA 3 on native FSR 3.1 without glare; 24GB 2K -> 0.85 + ultra LOD, HDR off on non-UW, VRS off for crisp RT foliage)
         if ($hw.IsRdna3 -and $cfg.Upscaler -eq 'fsr4') { $cfg.Upscaler = 'fsr3' }
         if ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k' -and $cfg.Scale -eq '0.75') { $cfg.Scale = '0.85' }
         if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) {
@@ -310,7 +310,8 @@ function Load-Config($hw) {
             $cfg.LowVolumetrics = $false
         }
         if ($cfg.Hdr -and $cfg.DisplayProfile -ne 'ultrawide') { $cfg.Hdr = $false }
-        $cfg.ConfigVersion = 54
+        $cfg.Vrs = $false
+        $cfg.ConfigVersion = 55
         Save-Config $cfg
     }
     if (-not $cfg.GameExe -or -not (Test-Path $cfg.GameExe)) {
@@ -507,7 +508,10 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
 
     if ($cfg.HwRt) {
         $e['VICTORY_HW_RT'] = '1'
-        $e['VICTORY_RT_PRESET'] = 'balanced'
+        # Full 4-layer Stock RT on 16+ GB GPUs (crisp foliage depth & 2x GI rays at ~0.2 FPS cost); balanced only on <=12 GB cards
+        if ($hw.VramGb -lt 15) {
+            $e['VICTORY_RT_PRESET'] = 'balanced'
+        }
         $e['VICTORY_HWRT_SKIP_PROCEDURAL'] = '1'
         $e['VICTORY_HWRT_HIT_GUARD'] = '1'
     } else {
@@ -1081,7 +1085,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v65.5 GOLD — Launcher"
+        Title="ReVIctory RU v65.6 GOLD — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1455,7 +1459,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v65.5 GOLD PGO · #496/#497 + HDR10 FG Fix + Wave A+B" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65.6 GOLD PGO · #499 AVX-512 + #500 DStorage + Stock RT + HDR10" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -2328,12 +2332,14 @@ $ui.btnPresetRt.Add_Click({
     } else {
         $cfg.Scale = '0.75'
     }
+    $cfg.Vrs = $false
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
-    Set-Status 'Включён «Ray Tracing (DXR 1.1)» — при первом старте автопрогреется RT-кэш.' '#FF7EB3'
+    Set-Status 'Включён «Ray Tracing (DXR 1.1)» — чёткая листва (VRS OFF + Stock RT на 16+ ГБ).' '#FF7EB3'
 })
 
 $ui.btnPresetUltra.Add_Click({
     $cfg.HwRt = $false
+    $cfg.Vrs = $false
     $cfg.LodPreset = 'ultra'
     $cfg.LowVolumetrics = $false
     $cfg.Scale = $(if ($cfg.DisplayProfile -eq 'tv4k') { '0.67' } elseif ($hw.VramGb -ge 15) { '0.85' } else { '0.75' })
