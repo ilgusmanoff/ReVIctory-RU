@@ -667,6 +667,8 @@ struct Lower<'a> {
     balloting: HashSet<Value>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
+    /// Cached [`quad_blocks`] for pixel shaders taking branches quad-wide (`VICTORY_QUAD_BRANCHES`).
+    quad_whole: Option<Option<Vec<bool>>>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1389,6 +1391,7 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
+            quad_whole: None,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),

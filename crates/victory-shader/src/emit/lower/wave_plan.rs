@@ -80,6 +80,142 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     Some(regions)
 }
 
+/// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
+/// there see the whole quad. No per-lane branch whose lanes can differ within a quad separates
+/// the block from the entry: branches on uniform conditions, those taken wide (`Structured::wide`),
+/// and those whose condition is made of whole-quad answers (`Atom::Quad`) do not. None with an
+/// indirect exit.
+///
+/// Ported from `zeldapkmn/larp-RT` `d4a104da`.
+pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let by_quad = |d: usize, when: Bool| {
+        st.wide.contains(&d)
+            || st
+                .bools
+                .support(when)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(_) | Atom::Quad(_)))
+    };
+    let kill = |when: Bool| st.bools.support(when).iter().any(|a| matches!(a, Atom::Quad(_)));
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { when, taken, not_taken } if by_quad(b, when) && kill(when) => {
+                let leaves = |t: usize| matches!(st.exits[t], LaneExit::End);
+                match (leaves(taken), leaves(not_taken)) {
+                    (true, false) => succ[b].push(not_taken),
+                    (false, true) => succ[b].push(taken),
+                    _ => succ[b].extend([taken, not_taken]),
+                }
+            }
+            LaneExit::Branch { taken, not_taken, .. } => succ[b].extend([taken, not_taken]),
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    let words = n.div_ceil(64);
+    let full = vec![u64::MAX; words];
+    let mut pdom: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            let mut v = if succ[b].is_empty() { vec![0; words] } else { full.clone() };
+            v[b / 64] |= 1 << (b % 64);
+            v
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev().filter(|&b| !succ[b].is_empty()) {
+            let mut v = full.clone();
+            for &t in &succ[b] {
+                for w in 0..words {
+                    v[w] &= pdom[t][w];
+                }
+            }
+            v[b / 64] |= 1 << (b % 64);
+            if v != pdom[b] {
+                pdom[b] = v;
+                changed = true;
+            }
+        }
+    }
+    let mut whole = vec![true; n];
+    for (d, e) in st.exits.iter().enumerate() {
+        let LaneExit::Branch { when, .. } = *e else { continue };
+        if by_quad(d, when) {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = succ[d].clone();
+        while let Some(b) = stack.pop() {
+            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+                continue;
+            }
+            seen[b] = true;
+            stack.extend(succ[b].iter().copied());
+        }
+        for b in (0..n).filter(|&b| seen[b]) {
+            whole[b] = false;
+        }
+    }
+    Some(whole)
+}
+
+/// Whether an instruction of this name samples with implicit derivatives in a pixel program.
+fn pixel_derivatives(name: &str) -> bool {
+    matches!(
+        name,
+        "image_sample"
+            | "image_sample_o"
+            | "image_sample_cl"
+            | "image_sample_b"
+            | "image_sample_b_cl"
+            | "image_sample_c"
+            | "image_sample_c_cl"
+            | "image_get_lod"
+    )
+}
+
+/// The per-lane branches (by IR block) of the pixel program `p` that keep the lanes of a quad
+/// apart where it samples with implicit derivatives (`zeldapkmn/larp-RT` `d4a104da`, road specks):
+/// those whose region ([`lane_regions`]) holds a block with such a sample that is not whole
+/// ([`quad_blocks`]). Only branches the console decides on a lane mask ([`Structured::wave_any`]).
+pub(crate) fn branches_apart_quads(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+    let whole = quad_blocks(st)?;
+    let apart: Vec<usize> = (0..p.blocks.len().min(whole.len()))
+        .filter(|&b| !whole[b] && p.blocks[b].insts.iter().any(|i| pixel_derivatives(i.name())))
+        .collect();
+    if apart.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        lane_regions(st)?
+            .into_iter()
+            .filter(|(d, region)| {
+                st.wave_any.get(*d).copied().flatten().is_some() && apart.iter().any(|&b| region[b])
+            })
+            .map(|(d, _)| d)
+            .collect(),
+    )
+}
+
+thread_local! {
+    /// [`take_quad_wide`].
+    static QUAD_WIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The branches the lowerings on this thread since the last call had each quad take together
+/// (`Lower::quad_wide`).
+pub(crate) fn take_quad_wide() -> u32 {
+    QUAD_WIDE.take()
+}
+
+pub(super) fn note_quad_wide() {
+    QUAD_WIDE.with(|n| n.set(n.get() + 1));
+}
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one

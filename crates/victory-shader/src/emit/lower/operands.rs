@@ -1192,6 +1192,9 @@ impl<'a> Lower<'a> {
     pub(super) fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        if self.s.pixel && self.s.threads.is_none() && self.s.mesh.is_none() {
+            return self.quad_wide(b, when, any);
+        }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
@@ -1234,6 +1237,32 @@ impl<'a> Lower<'a> {
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+    }
+
+    /// A pixel program's branch closing IR block `b` taken by each quad together
+    /// (`branches_apart_quads`, ported from `zeldapkmn/larp-RT` `d4a104da`): taken when some lane
+    /// of the quad's `when` holds (`any`), or when every one's does. Brings the whole 2×2 quad to
+    /// implicit-derivative texture samples so normal-map mip levels match the console (eliminating
+    /// dark 2×2 road specks in sunlit specular highlights).
+    fn quad_wide(&mut self, b: usize, when: Bool, any: bool) -> Result<V, Why> {
+        let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
+        if !whole.as_ref().is_some_and(|w| w.get(b).copied().unwrap_or(false)) {
+            return Err("a branch taken by the quad where its lanes may be apart");
+        }
+        let c = self.cur;
+        let mine = self.boolean(when, c)?;
+        let i32t = self.s.t.i32;
+        let own = self.s.m.cast(c, Cast::ZExt, mine, i32t);
+        self.s.flags |= flags::WAVE_OPS;
+        let mut quad = own;
+        for n in 0..4 {
+            let kn = self.s.m.i32(n);
+            let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[own, kn]);
+            quad = self.s.m.bin(c, if any { Bin::Or } else { Bin::And }, quad, read);
+        }
+        let z = self.s.m.i32(0);
+        note_quad_wide();
+        Ok(self.s.m.cmp(c, pred::NE, quad, z))
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).

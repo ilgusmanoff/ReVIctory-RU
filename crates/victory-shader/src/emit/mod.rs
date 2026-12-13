@@ -823,7 +823,64 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    // A pixel program whose samples with implicit derivatives sit behind per-lane branches:
+    // take those branches by each 2×2 quad together (`VICTORY_QUAD_BRANCHES=1`, ported from
+    // `zeldapkmn/larp-RT` `d4a104da`), so normal-map mip derivatives match console whole-quad
+    // mode and eliminate dark 2×2 sunlit asphalt specks. Falls back to per-lane on failure.
+    if native.stage == HwStage::Ps
+        && quad_branches_on()
+        && let Some(together) = quads_together(&p, &st)
+    {
+        lower::take_quad_wide();
+        if let Ok(shader) = emit(&c, &native, &p, &together, &io, &res) {
+            QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
+            return Ok(shader);
+        }
+        lower::take_quad_wide();
+    }
     emit(&c, &native, &p, &st, &io, &res)
+}
+
+/// `VICTORY_QUAD_BRANCHES=1`: pixel shader branches around implicit-derivative samples
+/// are taken quad-wide (`quads_together`) instead of per-lane, fixing dark 2×2 sunlit
+/// road specks (`zeldapkmn/larp-RT` `d4a104da`). Off by default until opt-in / verified.
+pub fn quad_branches_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_QUAD_BRANCHES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+thread_local! {
+    /// [`quad_branches_taken`].
+    static QUADS_TOGETHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The branches translations on this thread since the last call took quad-wide (`quads_together`).
+pub fn quad_branches_taken() -> u32 {
+    QUADS_TOGETHER.take()
+}
+
+/// Widens per-lane branches around pixel implicit-derivative samples into quad-wide branches
+/// round by round (`lower::branches_apart_quads` + `structure::structure_wide`).
+pub(crate) fn quads_together(p: &ir::Program, st: &structure::Structured) -> Option<structure::Structured> {
+    let mut wide = std::collections::HashSet::new();
+    let mut made: Option<structure::Structured> = None;
+    for _ in 0..32 {
+        let at = made.as_ref().unwrap_or(st);
+        let more: Vec<usize> = lower::branches_apart_quads(p, at)?
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        wide.extend(more);
+        made = Some(structure::structure_wide(p, &wide).ok()?);
+    }
+    made
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of

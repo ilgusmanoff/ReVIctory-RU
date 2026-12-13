@@ -534,6 +534,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::mesh_wave32() {
             bytes.extend_from_slice(b"VICTORY_MESH_WAVE32=1");
         }
+        if victory_shader::emit::quad_branches_on() {
+            bytes.extend_from_slice(b"VICTORY_QUAD_BRANCHES=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -685,7 +688,21 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
 
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let run = || victory_shader::emit::translate(c);
+        let run = || {
+            let _ = victory_shader::emit::quad_branches_taken();
+            let res = victory_shader::emit::translate(c);
+            let qb = victory_shader::emit::quad_branches_taken();
+            if qb > 0 {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        branches = qb,
+                        "pixel shaders: branches around implicit-derivative samples taken quad-wide (VICTORY_QUAD_BRANCHES=1; logged once)"
+                    );
+                }
+            }
+            res
+        };
         match mask {
             Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
             None => run(),

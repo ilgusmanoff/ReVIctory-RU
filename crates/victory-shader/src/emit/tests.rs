@@ -2840,11 +2840,13 @@ mod glass_lane_tests {
         if !dxc.exists() {
             return None;
         }
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| std::env::current_dir().expect("cwd"))
-            .join(format!("victory-lane-{}.dxil", std::process::id()));
+            .join(format!("victory-lane-{}-{n}.dxil", std::process::id()));
         if let Err(e) = std::fs::write(&file, container) {
             eprintln!("write failed: {e}");
             return None;
@@ -2923,6 +2925,84 @@ mod glass_lane_tests {
             and(&w64) + 1,
             "a wave32 program masks its host lane to 0..31; a wave64 program does not"
         );
+    }
+
+    #[test]
+    fn quad_branches_keeps_whole_quad_at_implicit_derivative_sample() {
+        use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+        assert!(!super::quad_branches_on(), "VICTORY_QUAD_BRANCHES must default off");
+        let s_mov_b32 = |sdst: u32, src0: u32| 0xBE80_0300 | (sdst << 16) | src0;
+        let s_load_dwordx8 = |sdata: u32, sbase: u32| [0xF40C_0000 | (sdata << 6) | (sbase >> 1), 0xFA00_0000];
+        let s_load_dwordx4 = |sdata: u32, sbase: u32| [0xF408_0000 | (sdata << 6) | (sbase >> 1), 0xFA00_0000];
+        let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+        let vop2 = |op: u32, vdst: u32, vsrc1: u32, src0: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| [0xD400_0000 | (op << 16) | vdst, (s2 << 18) | (s1 << 9) | s0];
+        let vopc = |op: u32, vsrc1: u32, src0: u32| 0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0;
+
+        let mut words = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(16, 0));
+        words.extend_from_slice(&s_load_dwordx4(24, 2));
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        words.push(vop1(0x006, 5, 256 + 4));
+        for r in 8..12 {
+            words.push(vop1(0x001, r, 128));
+        }
+        // v_cmp_gt_u32 vcc_lo, 2, v4; s_and_saveexec_b32 s28, vcc_lo; s_cbranch_execz +4
+        words.push(vopc(0xC4, 4, 130));
+        words.push(0xBE80_0000 | (28 << 16) | (0x3C << 8) | 106);
+        words.push(0xBF88_0000 | 4);
+        words.push(vop2(0x08, 6, 5, 240));
+        words.push(vop1(0x001, 7, 240));
+        words.extend_from_slice(&[(0x3C << 26) | (0x20 << 18) | (0xF << 8) | (1 << 3), ((24 >> 2) << 21) | ((16 >> 2) << 16) | (8 << 8) | 6]);
+        words.push(0x8000_0000 | (0x10 << 23) | (126 << 16) | (28 << 8) | 126);
+        words.extend_from_slice(&[0xF800_180F, 0x0B0A_0908, S_ENDPGM]);
+
+        let table = |user_data: u8, slot: u8| RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot,
+        };
+        let used = |kind: ResourceType, dwords: u8, user_data: u8, slot: u8| UsedResource {
+            kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords, user_data, slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![table(0, 0), table(2, 1)],
+            used: vec![used(ResourceType::Srv, 8, 0, 0), used(ResourceType::Sampler, 4, 2, 1)],
+            io: StageIo::Ps { inputs: Vec::new(), input_addr: 0, db_shader_control: 0, patches: Vec::new() },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let sample_block = p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == "image_sample")).expect("sample");
+        let per_lane = structure::structure(&p).expect("structure");
+        let branches = lower::branches_apart_quads(&p, &per_lane).expect("branches");
+        assert_eq!(branches.len(), 1, "one branch keeps the quad apart: {branches:?}");
+        let together = super::quads_together(&p, &per_lane).expect("taken by the quad");
+        assert_eq!(together.wide.len(), 1);
+        assert!(lower::branches_apart_quads(&p, &together).expect("after").is_empty());
+
+        let target = SigElement {
+            name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&per_lane)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+
+        lower::take_quad_wide();
+        let wide_ps = emit(&c, &native, &p, &together, &io, &res).expect("emit wide");
+        assert_eq!(lower::take_quad_wide(), 1, "one branch taken quad-wide");
+        if let Some(dump) = dump_dxil(&wide_ps.dxil) {
+            assert!(dump.contains("dx.op.quadReadLaneAt.i32"), "missing quadReadLaneAt.i32");
+            assert!(dump.contains("dx.op.sample.f32"), "missing sample.f32");
+        }
+        let plain_ps = emit(&c, &native, &p, &per_lane, &io, &res).expect("emit plain");
+        assert_eq!(lower::take_quad_wide(), 0);
+        assert_ne!(wide_ps.dxil, plain_ps.dxil);
+        let _ = sample_block;
     }
 }
 
