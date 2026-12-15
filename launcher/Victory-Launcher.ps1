@@ -257,12 +257,12 @@ function Load-Config($hw) {
     if (-not $cfg) {
         $prof = if ($hw.IsUltrawide) { 'ultrawide' } elseif ($hw.ScreenWidth -ge 3840) { 'tv4k' } elseif ($hw.ScreenWidth -ge 2560) { '2k' } else { '1080p' }
         $cfg = [pscustomobject]@{
-            ConfigVersion  = 55
+            ConfigVersion  = 56
             GameExe        = (AutoFind-GameExe)
             DisplayProfile = $prof
             Upscaler       = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-            Scale          = $(if ($prof -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -eq '2k') { '0.85' } else { '0.75' })
-            LodPreset      = $(if ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
+            Scale          = $(if ($prof -eq 'tv4k' -and $hw.VramGb -le 18) { '0.67' } elseif ($hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -in @('2k', 'ultrawide')) { '0.85' } else { '0.75' })
+            LodPreset      = $(if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) { 'ultra' } elseif ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
             MipDropMode    = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
             FrameGen       = $true
             AsyncFrameGen  = [bool]$hw.IsRdna4
@@ -301,24 +301,24 @@ function Load-Config($hw) {
             $cfg | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
         }
     }
-    if ([int]$cfg.ConfigVersion -lt 55) {
-        # Auto-migrate stale configs (keep RDNA 3 on native FSR 3.1 without glare; 24GB 2K -> 0.85 + ultra LOD, HDR off on non-UW, VRS off for crisp RT foliage)
+    if ([int]$cfg.ConfigVersion -lt 56) {
+        # Auto-migrate stale configs (keep RDNA 3 on native FSR 3.1 without glare; 24GB 2K/UW -> 0.85 + ultra LOD + full volumetrics, HDR off on non-UW, VRS off for crisp foliage)
         if ($hw.IsRdna3 -and $cfg.Upscaler -eq 'fsr4') { $cfg.Upscaler = 'fsr3' }
-        if ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k' -and $cfg.Scale -eq '0.75') { $cfg.Scale = '0.85' }
+        if ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -in @('2k', 'ultrawide') -and $cfg.Scale -eq '0.75') { $cfg.Scale = '0.85' }
         if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) {
-            if ($cfg.LodPreset -in @('mild', 'city', 'hydra', 'low')) { $cfg.LodPreset = 'ultra' }
+            if ($cfg.LodPreset -in @('off', 'mild', 'city', 'hydra', 'low')) { $cfg.LodPreset = 'ultra' }
             $cfg.LowVolumetrics = $false
         }
         if ($cfg.Hdr -and $cfg.DisplayProfile -ne 'ultrawide') { $cfg.Hdr = $false }
         $cfg.Vrs = $false
-        $cfg.ConfigVersion = 55
+        $cfg.ConfigVersion = 56
         Save-Config $cfg
     }
     if (-not $cfg.GameExe -or -not (Test-Path $cfg.GameExe)) {
         $det = AutoFind-GameExe
         if ($det) { $cfg.GameExe = $det; Save-Config $cfg }
     }
-    if ($cfg.DisplayProfile -eq 'tv4k' -and $cfg.Scale -ne '0.67') {
+    if ($cfg.DisplayProfile -eq 'tv4k' -and $hw.VramGb -le 18 -and $cfg.Scale -ne '0.67') {
         $cfg.Scale = '0.67'; Save-Config $cfg
     }
     return $cfg
@@ -584,14 +584,15 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_WORLD_DIST_SCALE'] = '0.6'
     }
 
-    # ── Quality & LOD (crisp long-range shadows =2 without tree pop-in) ──
+    # ── Quality & LOD (crisp long-range shadows =2, full trees/imposters & volumetrics on Ultra) ──
     $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
+    $volRay = if ($cfg.LowVolumetrics) { '0' } else { '1' }
     if ($cfg.LodPreset -eq 'ultra') {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=$volRay,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } elseif ($cfg.LodPreset -in @('mild', 'city', 'hydra', 'low')) {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } else {
-        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=1,terrainShadowQuality=1,treeQuality=1,imposterQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=1,terrainShadowQuality=1,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     }
 
     switch ($cfg.LodPreset) {
@@ -2305,8 +2306,9 @@ $ui.btnPresetFps.Add_Click({
     $cfg.FrameGen = $true
     $cfg.AsyncFrameGen = [bool]$hw.IsRdna4
     $cfg.Upscaler = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-    $cfg.Scale = $(if ($cfg.DisplayProfile -eq 'tv4k' -or $hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k') { '0.85' } else { '0.75' })
-    $cfg.LodPreset = 'off'
+    $cfg.Scale = $(if ($hw.VramGb -le 13) { '0.67' } elseif ($cfg.DisplayProfile -eq 'tv4k') { if ($hw.VramGb -gt 18) { '0.75' } else { '0.67' } } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -in @('2k', 'ultrawide')) { '0.85' } else { '0.75' })
+    $cfg.LodPreset = $(if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) { 'ultra' } else { 'off' })
+    $cfg.LowVolumetrics = (-not ($hw.IsRdna4 -or $hw.VramGb -gt 18))
     $cfg.MipDropMode = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
     $cfg.Vrs = $false
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
@@ -2323,12 +2325,14 @@ $ui.btnPresetRt.Add_Click({
         $cfg.MipDropMode = 'on'
     } elseif ($cfg.DisplayProfile -eq 'tv4k') {
         $cfg.Scale = '0.67'
+    } elseif ($hw.VramGb -gt 18) {
+        $cfg.Scale = $(if ($cfg.DisplayProfile -eq '2k') { '0.85' } else { '0.75' })
+        $cfg.LodPreset = 'ultra'
+        $cfg.LowVolumetrics = $false
     } elseif ($hw.IsRdna3) {
         $cfg.Scale = '0.75'
         $cfg.LodPreset = 'mild'
         $cfg.LowVolumetrics = $true
-    } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k') {
-        $cfg.Scale = '0.85'
     } else {
         $cfg.Scale = '0.75'
     }
