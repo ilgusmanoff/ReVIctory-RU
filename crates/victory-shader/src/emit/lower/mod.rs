@@ -48,11 +48,14 @@ mod hdr;
 mod image_buf;
 mod lds_gs;
 mod memory;
+mod meshcounts;
 mod operands;
 mod scrub;
 mod salu;
 mod settings;
 mod wave_plan;
+
+use super::meshexact::MeshExact;
 
 pub use hdr::hdr_clamp_on;
 pub use lds_gs::{lds_bounds_forced, lds_bounds_on};
@@ -128,6 +131,10 @@ pub(crate) struct Lowered {
     pub ray_queries: super::RayQueries,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Mesh (`VICTORY_MESH_EXACT`): class for the translation tally (`exact` or fallback reason).
+    pub mesh_class: Option<&'static str>,
+    /// Mesh (`VICTORY_MESH_EXACT=verify`): structural shape compared against the exact form.
+    pub mesh_shape: Option<super::meshexact::Shape>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -173,7 +180,11 @@ enum Stop {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     #[cfg(test)]
     record_test_ops(parts);
-    lower_counted(parts, counted_in_threads(parts))
+    let l = lower_counted(parts, counted_in_threads(parts))?;
+    if l.mesh_class.is_some() && !super::meshexact::forced() {
+        meshcounts::settled(parts, &l);
+    }
+    Ok(l)
 }
 
 /// With `VICTORY_TEST_OPS` set to a file: appends a line for each opcode
@@ -596,6 +607,20 @@ struct Lower<'a> {
     mesh_split: u32,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh (`VICTORY_MESH_EXACT`): mode for this lowering.
+    mesh_mode: MeshExact,
+    /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Mesh: class (`exact` or why no plan held) for the translation tally.
+    mesh_class: Option<&'static str>,
+    /// Mesh: `(vertices, primitives)` passed to `setMeshOutputCounts` at the plan's block exit.
+    mesh_counts_set: Option<(V, V)>,
+    /// Mesh (`verify`): DXIL block where `setMeshOutputCounts` was emitted.
+    mesh_call: Option<usize>,
+    /// Mesh (`verify`): DXIL blocks where output/index writes were emitted.
+    mesh_writes: Vec<usize>,
+    /// Mesh (`verify`): structural shape counters.
+    mesh_shape: super::meshexact::Shape,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -1198,7 +1223,19 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_plan = Some(plan);
+                        mesh_class = Some("exact");
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             if super::mesh_wave32() {
                 s.wave_size = Some(32);
             }
@@ -1369,6 +1406,13 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_split: 0,
             no_barrier,
+            mesh_mode,
+            mesh_plan,
+            mesh_class,
+            mesh_counts_set: None,
+            mesh_call: None,
+            mesh_writes: Vec::new(),
+            mesh_shape: super::meshexact::Shape::default(),
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -2210,6 +2254,9 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -2228,8 +2275,12 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let mesh_shape = self.mesh_shape_now();
+        let mesh_class = self.mesh_class;
         Ok(Lowered {
             wave_size,
+            mesh_class,
+            mesh_shape,
             cmp_samplers,
             root_cbvs,
             root_srvs,

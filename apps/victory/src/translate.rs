@@ -417,6 +417,9 @@ pub fn run(
         "             {} emitted of {} geometry programs; {} validated, {} pipelines",
         t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
     );
+    if let Some(line) = victory_shader::emit::mesh_exact_summary() {
+        println!("{line}");
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

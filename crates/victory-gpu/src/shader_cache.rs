@@ -537,6 +537,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::quad_branches_on() {
             bytes.extend_from_slice(b"VICTORY_QUAD_BRANCHES=1");
         }
+        let mesh_exact = victory_shader::emit::mesh_exact();
+        if mesh_exact != victory_shader::emit::MeshExact::Off {
+            bytes.extend_from_slice(b"VICTORY_MESH_EXACT=");
+            bytes.extend_from_slice(mesh_exact.name().as_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

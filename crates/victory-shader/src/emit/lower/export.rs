@@ -201,6 +201,21 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            // `VICTORY_MESH_EXACT=1`: a lane at or past the program's own count writes nothing
+            // (a write past the count is undefined on the host).
+            let mesh_guard = match self.mesh_counts_set {
+                Some((v, p)) if self.mesh_mode == MeshExact::Live => {
+                    let inside = self
+                        .s
+                        .m
+                        .cmp(self.cur, pred::IULT, flat, if primitive { p } else { v });
+                    Some(match mesh_guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                        None => inside,
+                    })
+                }
+                _ => mesh_guard,
+            };
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -266,6 +281,9 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+            if mesh {
+                self.mesh_wrote(u8::from(primitive));
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -295,6 +313,17 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // `VICTORY_MESH_EXACT=1`: a lane at or past the program's own primitive count writes none.
+        let guard = match self.mesh_counts_set {
+            Some((_, p)) if self.mesh_mode == MeshExact::Live => {
+                let inside = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                    None => inside,
+                })
+            }
+            _ => guard,
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -315,6 +344,10 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        // `VICTORY_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
+        // count is culled.
+        let mut culled = self.mesh_check_primitive(culled, indices);
+        let c = self.cur;
         // Split: drawn by the host group whose left-out quarter is the first
         // its corners leave out (`MESH_SPLIT`), with its corners' places
         // among the vertices that group writes.
@@ -350,6 +383,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.mesh_wrote(2);
         self.end_guarded(at, &[]);
         Ok(())
     }

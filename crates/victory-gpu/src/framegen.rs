@@ -1100,9 +1100,9 @@ fn debug_flags() -> u32 {
 }
 
 /// HUD-less copies kept in turn: one per back buffer of the swap chain
-/// (`host::present::BUFFERS`), so the one a generation still reads is not
-/// written while that frame is in flight.
-const HUDLESS_SLOTS: usize = 3;
+/// plus one extra for async frame generation (`vodka v1.4.1-pre.2`), so the
+/// texture an async generation still reads is not overwritten while in flight.
+const HUDLESS_SLOTS: usize = 4;
 
 /// Overlay textures kept in turn: rotating across three buffers prevents
 /// overwriting a UI texture that AMD's swap chain is still copying onto
@@ -1320,7 +1320,7 @@ impl Swap {
                 statistics: None,
                 rate: None,
                 with_hudless: 0,
-                hudless_full: [None, None, None],
+                hudless_full: [const { None }; HUDLESS_SLOTS],
                 hudless_turn: 0,
             },
             swap_chain,

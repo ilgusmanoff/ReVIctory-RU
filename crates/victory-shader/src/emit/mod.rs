@@ -109,6 +109,7 @@ mod gs_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod meshexact;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -148,6 +149,7 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
     signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
 }
 
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_va_cache_on, hdr_clamp_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
@@ -1479,17 +1481,20 @@ fn emit_program(
         .and_then(|notes| notes.into_iter().find(|n| n.stage == native.stage))
         .map(|n| n.descriptor_loads.iter().map(|d| (d.at, d.kind)).collect())
         .unwrap_or_default();
-    let l = lower::with_view_kinds(view_kinds, || {
-        lower::lower(&lower::Parts {
-            native,
-            p,
-            st,
-            io,
-            res,
-            inputs,
-            outputs,
-            prims,
-            mesh_stride,
+    let hash = u64::from_le_bytes(c.digest[..8].try_into().unwrap());
+    let l = meshexact::with_hash(hash, || {
+        lower::with_view_kinds(view_kinds, || {
+            lower::lower(&lower::Parts {
+                native,
+                p,
+                st,
+                io,
+                res,
+                inputs,
+                outputs,
+                prims,
+                mesh_stride,
+            })
         })
     })?;
     let wave_size = l.wave_size;
