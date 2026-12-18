@@ -801,6 +801,57 @@ fn pre_exposure() -> Option<f32> {
     })
 }
 
+/// Default FSR RCAS sharpening strength when `VICTORY_SHARPEN` is unset.
+/// Matches `vodka` / `vodka-rdna` (`0.20`) because the title dispatches FSR with
+/// `enableSharpening = 0, sharpness = 0.0`, which leaves FSR 3.1/4 noticeably soft.
+const DEFAULT_SHARPEN: f32 = 0.20;
+
+/// `VICTORY_SHARPEN=<0..=1 | off>`: AMD FidelityFX RCAS sharpening strength
+/// applied to every PC FSR (and DLSS when title sharpening is off) dispatch.
+/// Unset or empty defaults to `0.20`; `0`, `off`, `false`, or `no` disables it.
+fn sharpen_strength() -> f32 {
+    static SHARP: OnceLock<f32> = OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let set = std::env::var("VICTORY_SHARPEN").ok();
+        match sharpen_value(set.as_deref()) {
+            Some(v) => {
+                if v > 0.0 {
+                    tracing::info!(
+                        sharpness = v,
+                        source = if set.as_deref().unwrap_or("").trim().is_empty() { "default" } else { "VICTORY_SHARPEN" },
+                        "FidelityFX: RCAS sharpening enabled"
+                    );
+                } else {
+                    tracing::info!("FidelityFX: RCAS sharpening disabled (VICTORY_SHARPEN=0)");
+                }
+                v
+            }
+            None => {
+                tracing::warn!(
+                    value = set.as_deref().unwrap_or("").trim(),
+                    default = DEFAULT_SHARPEN,
+                    "VICTORY_SHARPEN ignored: expected off or a number in 0.0..=1.0; using default"
+                );
+                DEFAULT_SHARPEN
+            }
+        }
+    })
+}
+
+fn sharpen_value(spec: Option<&str>) -> Option<f32> {
+    let Some(raw) = spec.map(str::trim) else {
+        return Some(DEFAULT_SHARPEN);
+    };
+    if raw.is_empty() {
+        return Some(DEFAULT_SHARPEN);
+    }
+    if matches!(raw.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+        return Some(0.0);
+    }
+    let v: f32 = raw.parse().ok()?;
+    (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v)
+}
+
 /// `spec` as a pre-exposure: a finite number above 0; unset or empty is
 /// `None` (the title's own).
 fn pre_exposure_value(spec: Option<&str>) -> Option<f32> {
@@ -866,6 +917,11 @@ extern "C" fn ffxCreateContext(
                 max_output: create.max_output,
             }),
         );
+        if create.max_output[0] > 0 {
+            victory_gpu::external::set_upscaler_ratio(Some(
+                create.max_render[0] as f32 / create.max_output[0] as f32,
+            ));
+        }
         tracing::info!(
             render = ?create.max_render,
             output = ?create.max_output,
@@ -945,6 +1001,11 @@ extern "C" fn ffxCreateContext(
         // SAFETY: the PC provider just created the context with this allocator.
         victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe { (host.destroy)(context, memory) });
         return NO_PROVIDER;
+    }
+    if upscale.max_output[0] > 0 {
+        victory_gpu::external::set_upscaler_ratio(Some(
+            upscale.max_render[0] as f32 / upscale.max_output[0] as f32,
+        ));
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
     tracing::info!(
@@ -1399,6 +1460,12 @@ fn record_dlss_dispatch(
     let s = &dispatch.settings;
     let float = |i: usize| f32::from_bits(s[i]);
     let enable_sharp = (s[0] & 0xff) != 0;
+    let dlss_sharpness = if enable_sharp { float(1) } else { sharpen_strength() };
+    if output_size[0] > 0 {
+        victory_gpu::external::set_upscaler_ratio(Some(
+            dispatch.render_size[0] as f32 / output_size[0] as f32,
+        ));
+    }
     let req = DlssDispatch {
         color_in: slots[0],
         depth: slots[1],
@@ -1412,7 +1479,7 @@ fn record_dlss_dispatch(
         jitter: dispatch.jitter,
         motion_scale: dispatch.motion_scale,
         pre_exposure: float(3),
-        sharpness: if enable_sharp { float(1) } else { 0.0 },
+        sharpness: dlss_sharpness,
         reset: (s[4] & 0xff) != 0,
         near: float(5),
         far: float(6),
@@ -1511,6 +1578,19 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if output_size[0] > 0 {
+        victory_gpu::external::set_upscaler_ratio(Some(
+            dispatch.render_size[0] as f32 / output_size[0] as f32,
+        ));
+    }
+    let sharpness = sharpen_strength();
+    if sharpness > 0.0 {
+        dispatch.settings[0] = (dispatch.settings[0] & !0xff) | 1;
+        dispatch.settings[1] = sharpness.to_bits();
+    } else {
+        dispatch.settings[0] &= !0xff;
+        dispatch.settings[1] = 0.0f32.to_bits();
+    }
     if let Some(pre) = pre_exposure() {
         dispatch.settings[3] = pre.to_bits();
     }
@@ -1524,6 +1604,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                sharpen = (dispatch.settings[0] & 0xff) != 0,
+                sharpness = f32::from_bits(dispatch.settings[1]),
                 pre_exposure = f32::from_bits(dispatch.settings[3]),
                 flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX recorded the title's temporal dispatch");
@@ -1855,6 +1937,21 @@ mod tests {
         assert_eq!(pre_exposure_value(Some("1")), Some(1.0));
         for set in ["0", "0.0", "-1", "nan", "inf", "abc"] {
             assert_eq!(pre_exposure_value(Some(set)), None, "{set:?}");
+        }
+    }
+
+    #[test]
+    fn the_sharpen_switch_defaults_to_rcas_and_parses_bounds() {
+        assert_eq!(sharpen_value(None), Some(DEFAULT_SHARPEN));
+        assert_eq!(sharpen_value(Some("")), Some(DEFAULT_SHARPEN));
+        assert_eq!(sharpen_value(Some("  ")), Some(DEFAULT_SHARPEN));
+        for off in ["0", "0.0", "off", "OFF", "false", "no"] {
+            assert_eq!(sharpen_value(Some(off)), Some(0.0), "{off:?}");
+        }
+        assert_eq!(sharpen_value(Some("0.35")), Some(0.35));
+        assert_eq!(sharpen_value(Some("1")), Some(1.0));
+        for bad in ["-0.1", "1.1", "nan", "inf", "abc"] {
+            assert_eq!(sharpen_value(Some(bad)), None, "{bad:?}");
         }
     }
 }

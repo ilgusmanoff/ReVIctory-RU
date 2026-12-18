@@ -4,6 +4,7 @@
 //! translation.)
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -223,13 +224,142 @@ pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
     }
 }
 
-/// Raises `MaxAnisotropy` on a host `D3D12_SAMPLER_DESC` created via plain
-/// `CreateSampler` when its filter is anisotropic and its level is over 1.
-pub(crate) fn raise_host_anisotropy(desc: &mut D3D12_SAMPLER_DESC) {
+/// Raises `MaxAnisotropy` and applies `VICTORY_MIP_BIAS` (when configured) on a
+/// host `D3D12_SAMPLER_DESC` created via plain `CreateSampler`.
+pub(crate) fn adjust_host_sampler(desc: &mut D3D12_SAMPLER_DESC) {
     let aniso = (desc.Filter.0 & 0x7f) == 0x55;
     if aniso {
         desc.MaxAnisotropy = raised(desc.MaxAnisotropy.clamp(1, 16), true, anisotropy_floor());
     }
+    apply_mip_bias(desc, None);
+}
+
+/// Active upscaler render-to-display width ratio (`f32::to_bits`, 0 when unset).
+static UPSCALER_RATIO: AtomicU32 = AtomicU32::new(0);
+
+/// Records the active upscaler render-to-display width ratio for `VICTORY_MIP_BIAS=auto|auto-soft`.
+pub(crate) fn set_upscaler_ratio(ratio: Option<f32>) {
+    let bits = ratio
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map_or(0, f32::to_bits);
+    UPSCALER_RATIO.store(bits, Relaxed);
+}
+
+fn upscaler_ratio() -> Option<f32> {
+    let bits = UPSCALER_RATIO.load(Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// `VICTORY_MIP_BIAS`: opt-in texture LOD mip-bias policy for dynamic samplers
+/// (`CreateSamplerX` / `CreateSampler`), off by default.
+///
+/// - unset / `off`: leaves the title's own bias (`words[11] + clamp(words[12])`) untouched.
+/// - `auto`: `NativeBias + log2(render / display) - 1.0` while an upscaler is active,
+///   replacing console `words[12]` so it never double-biases and lifts the `-2.0` clamp.
+/// - `auto-soft`: `NativeBias + log2(render / display)` (soft bound when `-1.0` shimmers).
+/// - `<number>` (e.g. `-0.35`, `-0.5`): adds an explicit offset onto the incoming bias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MipBiasMode {
+    Off,
+    Auto,
+    AutoSoft,
+    Offset(f32),
+}
+
+fn parse_mip_bias(value: Option<&str>) -> Option<MipBiasMode> {
+    let v = value?.trim().trim_matches('"');
+    if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+        return Some(MipBiasMode::Off);
+    }
+    if v.eq_ignore_ascii_case("auto") {
+        return Some(MipBiasMode::Auto);
+    }
+    if v.eq_ignore_ascii_case("auto-soft") || v.eq_ignore_ascii_case("soft") {
+        return Some(MipBiasMode::AutoSoft);
+    }
+    let delta: f32 = v.parse().ok()?;
+    delta
+        .is_finite()
+        .then(|| MipBiasMode::Offset(delta.clamp(-16.0, 16.0)))
+}
+
+fn mip_bias_mode() -> MipBiasMode {
+    static MODE: OnceLock<MipBiasMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MIP_BIAS").ok();
+        let Some(ref text) = raw else {
+            return MipBiasMode::Off;
+        };
+        match parse_mip_bias(Some(text)) {
+            Some(mode) => {
+                if mode != MipBiasMode::Off {
+                    tracing::info!(?mode, "samplers: texture LOD mip-bias policy enabled (VICTORY_MIP_BIAS)");
+                }
+                mode
+            }
+            None => {
+                tracing::warn!(
+                    value = text.trim(),
+                    "VICTORY_MIP_BIAS ignored: expected auto, auto-soft, off, or a finite number"
+                );
+                MipBiasMode::Off
+            }
+        }
+    })
+}
+
+/// Applies `mode` (with active `ratio`) to `desc`, keeping comparison, min/max
+/// reduction, flat-LOD (`MinLOD >= MaxLOD`), and non-anisotropic point samplers untouched.
+/// When `native_bias` is `Some(word11)`, `Auto`/`AutoSoft` replaces console `words[12]`
+/// instead of stacking on top of it (preventing double-biasing).
+fn apply_mip_bias_with(
+    desc: &mut D3D12_SAMPLER_DESC,
+    mode: MipBiasMode,
+    ratio: Option<f32>,
+    native_bias: Option<f32>,
+) {
+    if mode == MipBiasMode::Off {
+        return;
+    }
+    let filter = desc.Filter.0 as u32;
+    let reduction = (filter >> 7) & 3;
+    // Keep comparison, min/max reduction, flat LOD, and pure point samplers untouched.
+    if reduction != 0
+        || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER
+        || desc.MinLOD >= desc.MaxLOD
+        || ((filter & 0x40) == 0 && (filter & 0x14) == 0)
+    {
+        return;
+    }
+    let log = |r: Option<f32>| r.filter(|v| v.is_finite() && *v > 0.0).map(f32::log2);
+    let new_bias = match mode {
+        MipBiasMode::Off => return,
+        MipBiasMode::Auto => {
+            let Some(l) = log(ratio) else { return };
+            let base = native_bias.unwrap_or(desc.MipLODBias);
+            (if base.is_finite() { base } else { 0.0 }) + (l - 1.0)
+        }
+        MipBiasMode::AutoSoft => {
+            let Some(l) = log(ratio) else { return };
+            let base = native_bias.unwrap_or(desc.MipLODBias);
+            (if base.is_finite() { base } else { 0.0 }) + l
+        }
+        MipBiasMode::Offset(delta) => {
+            let base = if desc.MipLODBias.is_finite() { desc.MipLODBias } else { 0.0 };
+            base + delta
+        }
+    };
+    if new_bias.is_finite() {
+        desc.MipLODBias = new_bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+}
+
+fn apply_mip_bias(desc: &mut D3D12_SAMPLER_DESC, native_bias: Option<f32>) {
+    let mode = mip_bias_mode();
+    if mode == MipBiasMode::Off {
+        return;
+    }
+    apply_mip_bias_with(desc, mode, upscaler_ratio(), native_bias);
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -238,7 +368,7 @@ pub(crate) fn raise_host_anisotropy(desc: &mut D3D12_SAMPLER_DESC) {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let mut desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -255,7 +385,13 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host();
+    let native_first = f(11);
+    apply_mip_bias(
+        &mut desc,
+        Some(if native_first.is_finite() { native_first } else { 0.0 }),
+    );
+    desc
 }
 
 #[cfg(test)]
@@ -435,5 +571,50 @@ mod tests {
         assert_eq!(raised(16, true, Some(8)), 16);
         assert_eq!(raised(1, true, Some(16)), 1);
         assert_eq!(raised(4, false, Some(16)), 4);
+    }
+
+    #[test]
+    fn mip_bias_parses_and_deduplicates_console_secondary_bias() {
+        assert_eq!(parse_mip_bias(Some("off")), Some(MipBiasMode::Off));
+        assert_eq!(parse_mip_bias(Some("auto")), Some(MipBiasMode::Auto));
+        assert_eq!(parse_mip_bias(Some("AUTO-SOFT")), Some(MipBiasMode::AutoSoft));
+        assert_eq!(parse_mip_bias(Some("-0.5")), Some(MipBiasMode::Offset(-0.5)));
+        assert_eq!(parse_mip_bias(Some("nan")), None);
+
+        // Bilinear + linear mips sampler with console secondary bias = -1.585 and word 11 = 0.0.
+        let mut w = [0u32; 27];
+        w[1] = 1;
+        w[2] = 1;
+        w[3] = 2;
+        w[10] = 1000.0f32.to_bits();
+        w[12] = (-1.585f32).to_bits();
+        let base = console(&w);
+
+        // Auto replaces word 12 (never double-biases): log2(0.5) - 1.0 = -2.0.
+        let mut d = base;
+        apply_mip_bias_with(&mut d, MipBiasMode::Auto, Some(0.5), Some(0.0));
+        assert!((d.MipLODBias - (-2.0)).abs() < 1e-4, "got {}", d.MipLODBias);
+
+        // Auto at Ultra Performance (1/3) lifts console's -2.0 clamp to -2.585.
+        let mut d = base;
+        apply_mip_bias_with(&mut d, MipBiasMode::Auto, Some(1.0 / 3.0), Some(0.0));
+        assert!((d.MipLODBias - (-2.58496)).abs() < 1e-3, "got {}", d.MipLODBias);
+
+        // Explicit offset adds onto incoming bias (-1.585 + -0.5 = -2.085).
+        let mut d = base;
+        apply_mip_bias_with(&mut d, MipBiasMode::Offset(-0.5), Some(0.667), Some(0.0));
+        assert!((d.MipLODBias - (-2.085)).abs() < 1e-3, "got {}", d.MipLODBias);
+
+        // Comparison, reduction, flat-LOD, and point samplers stay untouched.
+        for mut skip in [
+            { let mut x = w; x[16] = 4; console(&x) },
+            { let mut x = w; x[5] = 1; console(&x) },
+            { let mut x = w; x[3] = 0; console(&x) },
+            { let mut x = w; x[1] = 0; x[2] = 0; console(&x) },
+        ] {
+            let before = skip.MipLODBias;
+            apply_mip_bias_with(&mut skip, MipBiasMode::Offset(-1.0), Some(0.5), Some(0.0));
+            assert_eq!(skip.MipLODBias, before);
+        }
     }
 }

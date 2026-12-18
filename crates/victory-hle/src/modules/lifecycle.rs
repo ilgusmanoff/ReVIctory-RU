@@ -1235,6 +1235,7 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    super::xgamesave::drain_on_exit();
     // SAFETY: ends this process, as the console ends a suspended title. A run
     // asked to start again from the menu leaves [`victory_core::restart::AGAIN`],
     // which the launcher starts the game again on.

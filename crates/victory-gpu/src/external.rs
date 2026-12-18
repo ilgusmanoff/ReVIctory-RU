@@ -63,6 +63,11 @@ impl Recording<'_> {
     }
 }
 
+/// Records the active upscaler render-to-display width ratio for `VICTORY_MIP_BIAS`.
+pub fn set_upscaler_ratio(ratio: Option<f32>) {
+    crate::sampler::set_upscaler_ratio(ratio);
+}
+
 /// The producer recorded its output on the host's command list.
 pub fn output_written(resource: This) {
     crate::texture::host_written(resource);

@@ -665,11 +665,46 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
+        // Two-slice direct copy from VecDeque without per-sample pop_front overhead
+        // (ported from skuza-oss/vodka W3-3).
+        let (front, back) = voice.pcm.as_slices();
+        let front = &front[..front.len().min(SAMPLES_PER_BLOCK)];
+        let back = &back[..back.len().min(SAMPLES_PER_BLOCK - front.len())];
+        let count = front.len() + back.len();
+        #[cfg(target_endian = "little")]
+        {
+            let front_bytes = size_of_val(front);
+            let back_bytes = size_of_val(back);
+            // SAFETY: front/back are &[i16] whose byte sizes sum to count*2 <= BLOCK_BYTES.
+            unsafe {
+                std::ptr::copy_nonoverlapping(front.as_ptr().cast::<u8>(), out.as_mut_ptr(), front_bytes);
+                if back_bytes != 0 {
+                    std::ptr::copy_nonoverlapping(
+                        back.as_ptr().cast::<u8>(),
+                        out.as_mut_ptr().add(front_bytes),
+                        back_bytes,
+                    );
+                }
+            }
+            if count < SAMPLES_PER_BLOCK {
+                out[count * 2..BLOCK_BYTES].fill(0);
+            }
         }
+        #[cfg(target_endian = "big")]
+        {
+            for (pair, &sample) in out.as_chunks_mut::<2>().0.iter_mut().zip(front.iter().chain(back)) {
+                pair.copy_from_slice(&sample.to_le_bytes());
+            }
+            if count < SAMPLES_PER_BLOCK {
+                out[count * 2..BLOCK_BYTES].fill(0);
+            }
+        }
+        if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+            for &sample in front.iter().chain(back) {
+                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+            }
+        }
+        voice.pcm.drain(..count);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);

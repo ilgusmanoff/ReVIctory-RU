@@ -9972,7 +9972,7 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
-            crate::sampler::raise_host_anisotropy(&mut desc);
+            crate::sampler::adjust_host_sampler(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

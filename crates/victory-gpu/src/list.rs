@@ -1876,6 +1876,9 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if (flags & 3) == 0 {
+            return;
+        }
         let dsv = host.dsv(texture, view.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {

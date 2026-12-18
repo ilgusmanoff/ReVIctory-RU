@@ -133,8 +133,29 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let mut out = Vec::with_capacity(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
-    for _ in 0..bits / 8 {
-        out.push(cursor.byte()?);
+    let mut bytes = bits / 8;
+    while bytes != 0 {
+        // Leave header/stream skips and split bytes to the bit cursor. Limit
+        // wide loads to the current payload, even for a truncated packet.
+        let offset = cursor.pos % PACKET_BITS;
+        let at = cursor.pos / 8;
+        let available = (PACKET_BYTES - offset / 8).min(data.len().saturating_sub(at));
+        let shift = cursor.pos & 7;
+        if offset != 0 && shift == 0 && available != 0 {
+            let n = bytes.min(available);
+            out.extend_from_slice(&data[at..at + n]);
+            cursor.pos += n * 8;
+            bytes -= n;
+        } else if offset != 0 && bytes >= 8 && available >= 9 {
+            let word = u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+            let extra = u64::from(data[at + 8]) >> (8 - shift);
+            out.extend_from_slice(&((word << shift) | extra).to_be_bytes());
+            cursor.pos += 64;
+            bytes -= 8;
+        } else {
+            out.push(cursor.byte()?);
+            bytes -= 1;
+        }
     }
     let tail = (bits % 8) as u32;
     if tail != 0 {
@@ -191,30 +212,87 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     (end / 8 < data.len()).then_some(end)
 }
 
-// Bitstream reading inside a frame.
+// Bitstream reading inside a frame (64-bit reservoir, ported from skuza-oss/vodka W3-3).
 
 struct Bits<'a> {
     data: &'a [u8],
-    pos: usize,
+    // The input is virtually zero-padded past EOF. Counting those bytes too
+    // keeps consumed() exact even for repeated reads beyond a truncated frame.
+    byte_pos: usize,
+    cache: u64,
+    avail: u32,
+    // Logical frame limit, independent of the bytes visible to peek32().
     end: usize,
 }
 
-impl Bits<'_> {
-    fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8], end: usize) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            cache: 0,
+            avail: 0,
+            end,
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        debug_assert!(self.avail <= 32);
+        let word = match self.data.get(self.byte_pos..self.byte_pos + 4) {
+            Some(bytes) => u32::from_be_bytes(bytes.try_into().unwrap()),
+            None => self.tail(),
+        };
+        // Unread bits occupy the high end, with zeros below them.
+        self.cache |= u64::from(word) << (32 - self.avail);
+        self.byte_pos += 4;
+        self.avail += 32;
+    }
+
+    #[cold]
+    fn tail(&self) -> u32 {
+        let bytes = self.data.get(self.byte_pos..).unwrap_or_default();
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        u32::from_be_bytes(word)
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        if self.avail < 32 {
+            self.refill();
+        }
+        (self.cache >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        debug_assert!(n <= 32 && n <= self.avail);
+        self.cache <<= n;
+        self.avail -= n;
+    }
+
+    fn skip(&mut self, n: usize) {
+        let pos = self.consumed() + n;
+        self.byte_pos = pos / 8;
+        self.cache = 0;
+        self.avail = 0;
+        if pos % 8 != 0 {
+            self.refill();
+            self.consume((pos % 8) as u32);
+        }
+    }
+
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
-        let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.cache >> (64 - n)) as u32;
+        self.consume(n);
         v
     }
 
@@ -227,11 +305,11 @@ impl Bits<'_> {
     }
 
     fn consumed(&self) -> usize {
-        self.pos
+        self.byte_pos * 8 - self.avail as usize
     }
 
     fn overread(&self) -> bool {
-        self.pos > self.end
+        self.consumed() > self.end
     }
 }
 
@@ -257,7 +335,7 @@ impl Vlc {
         let v = bits.peek32();
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
+        bits.consume(len as u32);
         symbol
     }
 }
@@ -319,8 +397,16 @@ fn log2(v: usize) -> u32 {
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+fn imdct_half_with_scratch(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    scratch: &mut [[f64; FRAME_SAMPLES / 2]; 2],
+) {
     let n = input.len();
+    if n < 2 {
+        return;
+    }
     let m = n / 2;
     let built;
     let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
@@ -330,15 +416,15 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
-    let mut stack = [0f64; FRAME_SAMPLES];
     let mut heap = Vec::new();
-    let (re, im) = if m <= stack.len() / 2 {
-        stack.split_at_mut(m)
+    let (re, im) = if m <= FRAME_SAMPLES / 2 {
+        let [re, im] = scratch;
+        (&mut re[..m], &mut im[..m])
     } else {
         heap.resize(2 * m, 0f64);
-        heap.split_at_mut(m)
+        let (re, im) = heap.split_at_mut(m);
+        (re, &mut im[..m])
     };
-    let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
     let pre = rotations
@@ -359,6 +445,12 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
     }
+}
+
+#[cfg(test)]
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    let mut scratch = [[0.0f64; FRAME_SAMPLES / 2]; 2];
+    imdct_half_with_scratch(input, out, scale, &mut scratch);
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
@@ -563,6 +655,8 @@ pub struct Decoder {
     sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
     sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
     ch: [Channel; 2],
+    scratch: [[f64; FRAME_SAMPLES / 2]; 2],
+    pcm_kernel: PcmKernel,
     // Per subframe.
     subframe_len: usize,
     channels_for_cur_subframe: usize,
@@ -628,6 +722,8 @@ impl Decoder {
             sfb_offsets,
             sf_offsets,
             ch: [Channel::new(), Channel::new()],
+            scratch: [[0.0; FRAME_SAMPLES / 2]; 2],
+            pcm_kernel: PcmKernel::configured(),
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
             channel_indexes: [0, 1],
@@ -653,14 +749,10 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            // Past the data there are only zeros to read. A count beyond it
-            // would never let a stereo tile header overread, and its loop
-            // takes no subframe on zero bits, so it would spin for good.
-            end: bits.min(data.len().saturating_mul(8)),
-        };
+        // Past the data there are only zeros to read. A count beyond it
+        // would never let a stereo tile header overread, and its loop
+        // takes no subframe on zero bits, so it would spin for good.
+        let mut b = Bits::new(data, bits.min(data.len().saturating_mul(8)));
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -669,15 +761,19 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        self.append_pcm(out, FRAME_SAMPLES);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    fn append_pcm(&self, out: &mut Vec<i16>, samples: usize) {
+        let start = out.len();
+        out.resize(start + samples * self.channels, 0);
+        let right = (self.channels == 2).then(|| &self.ch[1].out[..samples]);
+        self.pcm_kernel
+            .pack(&self.ch[0].out[..samples], right, &mut out[start..]);
     }
 
     /// What this decoder carries into its next frame, for a stream that
@@ -686,11 +782,7 @@ impl Decoder {
     /// and the half frame of overlap still to be added to.
     pub fn carry(&self) -> Carry {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        self.append_pcm(&mut samples, FRAME_SAMPLES / 2);
         Carry {
             block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
             samples,
@@ -720,11 +812,7 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        self.append_pcm(out, FRAME_SAMPLES / 2);
         self.reset();
     }
 
@@ -1049,7 +1137,7 @@ impl Decoder {
                 let len = b.read(4);
                 fill = b.read(len) as usize + 1;
             }
-            b.pos += fill;
+            b.skip(fill);
         }
         if b.bit() {
             return Err(Error("reserved bit"));
@@ -1081,19 +1169,19 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
                 let negative = step == -32;
                 let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
+                while b.consumed() + 5 <= b.end {
+                    let ext = b.read(5) as i32;
+                    quant += ext;
+                    if ext != 31 {
                         break;
                     }
-                    quant += 31;
                 }
-                quant_step += if negative { -(quant + step) } else { quant + step };
+                quant_step += if negative { -quant } else { quant };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1116,7 +1204,7 @@ impl Decoder {
 
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            if self.ch[c].transmit_coefs && b.pos < b.end {
+            if self.ch[c].transmit_coefs && b.consumed() < b.end {
                 self.coefficients(b, c)?;
             } else {
                 self.ch[c].coeffs[..subframe_len].fill(0.0);
@@ -1142,7 +1230,12 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                imdct_half_with_scratch(
+                    &tmp[..subframe_len],
+                    &mut ch.out[at..at + subframe_len],
+                    scale,
+                    &mut self.scratch,
+                );
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -1220,6 +1313,143 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
 
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+/// Bit-exact SIMD `f32 -> i16` PCM packing (ported from skuza-oss/vodka W3-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcmKernel {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Sse2,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl PcmKernel {
+    fn configured() -> Self {
+        static KERNEL: OnceLock<PcmKernel> = OnceLock::new();
+        *KERNEL.get_or_init(|| Self::select(std::env::var("VICTORY_XMA_SIMD").ok().as_deref()))
+    }
+
+    fn select(_setting: Option<&str>) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if _setting.map(str::trim) == Some("0") {
+                Self::Scalar
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                Self::Avx2
+            } else {
+                Self::Sse2
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::Scalar
+        }
+    }
+
+    fn pack(self, left: &[f32], right: Option<&[f32]>, out: &mut [i16]) {
+        let channels = if right.is_some() { 2 } else { 1 };
+        assert_eq!(out.len(), left.len() * channels);
+        assert!(right.is_none_or(|r| r.len() == left.len()));
+        #[cfg(target_arch = "x86_64")]
+        let done = match self {
+            Self::Scalar => 0,
+            Self::Sse2 => pcm_blocks(left, right, out, pack_sse2),
+            // SAFETY: select checked AVX2.
+            Self::Avx2 => unsafe { pcm_avx2(left, right, out) },
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        for (i, dst) in out.chunks_exact_mut(channels).enumerate().skip(done) {
+            dst[0] = to_i16(left[i]);
+            if let Some(r) = right {
+                dst[1] = to_i16(r[i]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn pcm_blocks(
+    left: &[f32],
+    right: Option<&[f32]>,
+    out: &mut [i16],
+    pack: impl Fn(&[f32; 8]) -> std::arch::x86_64::__m128i,
+) -> usize {
+    use std::arch::x86_64::*;
+    let (left, _) = left.as_chunks::<8>();
+    if let Some(right) = right {
+        for ((l, r), dst) in left
+            .iter()
+            .zip(right.as_chunks::<8>().0)
+            .zip(out.as_chunks_mut::<16>().0)
+        {
+            let (l, r) = (pack(l), pack(r));
+            // SAFETY: two unaligned stores cover 16 samples.
+            unsafe {
+                _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_unpacklo_epi16(l, r));
+                _mm_storeu_si128(dst.as_mut_ptr().add(8).cast(), _mm_unpackhi_epi16(l, r));
+            }
+        }
+    } else {
+        for (src, dst) in left.iter().zip(out.as_chunks_mut::<8>().0) {
+            // SAFETY: dst contains 8 samples.
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), pack(src)) };
+        }
+    }
+    left.len() * 8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn pack_sse2(src: &[f32; 8]) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is baseline on x86_64 and both loads fit in the 8 floats.
+    unsafe {
+        let round = |x| {
+            let abs = _mm_andnot_ps(_mm_set1_ps(-0.0), x);
+            let scaled = _mm_mul_ps(abs, _mm_set1_ps(32768.0));
+            let v = _mm_min_ps(_mm_max_ps(scaled, _mm_setzero_ps()), _mm_set1_ps(32768.0));
+            let whole = _mm_cvttps_epi32(v);
+            let frac = _mm_sub_ps(v, _mm_cvtepi32_ps(whole));
+            let up = _mm_castps_si128(_mm_cmpge_ps(frac, _mm_set1_ps(0.5)));
+            let rounded = _mm_sub_epi32(whole, up);
+            let sign = _mm_srai_epi32::<31>(_mm_castps_si128(x));
+            _mm_sub_epi32(_mm_xor_si128(rounded, sign), sign)
+        };
+        _mm_packs_epi32(
+            round(_mm_loadu_ps(src.as_ptr())),
+            round(_mm_loadu_ps(src.as_ptr().add(4))),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pcm_avx2(left: &[f32], right: Option<&[f32]>, out: &mut [i16]) -> usize {
+    use std::arch::x86_64::*;
+    pcm_blocks(left, right, out, |src| {
+        // SAFETY: src contains 8 floats.
+        let x = unsafe { _mm256_loadu_ps(src.as_ptr()) };
+        let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
+        let scaled = _mm256_mul_ps(abs, _mm256_set1_ps(32768.0));
+        let v = _mm256_min_ps(
+            _mm256_max_ps(scaled, _mm256_setzero_ps()),
+            _mm256_set1_ps(32768.0),
+        );
+        let whole = _mm256_cvttps_epi32(v);
+        let frac = _mm256_sub_ps(v, _mm256_cvtepi32_ps(whole));
+        let up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(frac, _mm256_set1_ps(0.5)));
+        let rounded = _mm256_sub_epi32(whole, up);
+        let sign = _mm256_srai_epi32::<31>(_mm256_castps_si256(x));
+        let signed = _mm256_sub_epi32(_mm256_xor_si256(rounded, sign), sign);
+        _mm_packs_epi32(
+            _mm256_castsi256_si128(signed),
+            _mm256_extracti128_si256::<1>(signed),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1877,6 +2107,92 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    #[test]
+    fn reservoir_matches_byte_reader_through_eof() {
+        let mut noise = Noise(0xb02e_fe43_1234_5678);
+        let reference_peek = |data: &[u8], pos: usize| -> u32 {
+            let mut v = 0u64;
+            for i in 0..5 {
+                v = v << 8 | u64::from(*data.get(pos / 8 + i).unwrap_or(&0));
+            }
+            (v << (24 + pos % 8) >> 32) as u32
+        };
+        for len in 0..=32 {
+            let data: Vec<u8> = (0..len).map(|_| noise.next() as u8).collect();
+            for pos in (0..=len * 8 + 33).step_by(3) {
+                let v = reference_peek(&data, pos);
+                for n in [0, 1, 5, 8, 15, 24, 31, 32] {
+                    let end = (len * 8).saturating_sub(n % 8);
+                    let mut b = Bits::new(&data, end);
+                    b.skip(pos);
+                    assert_eq!(b.peek32(), v);
+                    assert_eq!(b.consumed(), pos);
+                    let expected = (u64::from(v) >> (32 - n)) as u32;
+                    assert_eq!(b.read(n as u32), expected);
+                    assert_eq!(b.peek32(), reference_peek(&data, pos + n));
+                    assert_eq!(b.consumed(), pos + n);
+                    assert_eq!(b.overread(), pos + n > end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pcm_kernels_match_scalar_at_all_half_steps_and_tails() {
+        let mut noise = Noise(0xd7a2_b501_9876_5432);
+        let mut values = Vec::new();
+        for v in [
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            0.49999997,
+            0.5,
+            1.0,
+            1.5,
+            32767.4 / 32768.0,
+            32767.6 / 32768.0,
+            32768.4 / 32768.0,
+            32768.5 / 32768.0,
+        ] {
+            values.extend([v, -v]);
+        }
+        for i in 0..32768 {
+            let half = ((i as f32 + 0.5) / 32768.0).to_bits();
+            for bits in half - 1..=half + 1 {
+                let v = f32::from_bits(bits);
+                values.extend([v, -v]);
+            }
+        }
+        for _ in 0..20_000 {
+            values.push(noise.next() as i32 as f32 / 1073741824.0);
+            values.push(f32::from_bits(noise.next() as u32));
+        }
+        let reversed: Vec<_> = values.iter().rev().copied().collect();
+        for kernel in [
+            PcmKernel::select(None),
+            #[cfg(target_arch = "x86_64")]
+            PcmKernel::Sse2,
+        ] {
+            for n in (0..=17).chain([values.len()]) {
+                for channels in [1, 2] {
+                    let mut out = vec![12345; n * channels + 2];
+                    let right = (channels == 2).then_some(&reversed[..n]);
+                    kernel.pack(&values[..n], right, &mut out[1..1 + n * channels]);
+                    assert_eq!((out[0], out[n * channels + 1]), (12345, 12345));
+                    for i in 0..n {
+                        assert_eq!(out[1 + i * channels], to_i16(values[i]), "{kernel:?} i={i}");
+                        if let Some(r) = right {
+                            assert_eq!(out[2 + i * channels], to_i16(r[i]), "{kernel:?} i={i}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

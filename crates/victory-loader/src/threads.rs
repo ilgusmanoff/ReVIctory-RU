@@ -78,8 +78,14 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
+static BEFORE_DETACH: OnceLock<fn()> = OnceLock::new();
 static BEFORE_THREAD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
 static BEFORE_DLL_TEARDOWN: OnceLock<fn()> = OnceLock::new();
+
+/// Runs once at process exit while background workers can still finish.
+pub fn set_before_detach(hook: fn()) {
+    let _ = BEFORE_DETACH.set(hook);
+}
 
 /// Runs the title runner's final save while worker threads can still release locks.
 pub fn set_before_thread_shutdown(save: fn()) {
@@ -122,6 +128,9 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    if let Some(hook) = BEFORE_DETACH.get() {
+        hook();
+    }
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before

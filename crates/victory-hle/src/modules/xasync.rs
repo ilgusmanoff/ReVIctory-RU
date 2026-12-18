@@ -559,18 +559,33 @@ fn release(block: *mut AsyncBlock) {
     }
 }
 
-pub fn XAsyncBegin(
+fn release_call(call: &Arc<Call>, block: *mut AsyncBlock) {
+    // Unlocked before the provider runs: it may call back into us.
+    let removed = {
+        let mut calls = lock(&CALLS);
+        if calls
+            .get(&(block as usize))
+            .is_some_and(|current| Arc::ptr_eq(current, call))
+        {
+            calls.remove(&(block as usize))
+        } else {
+            None
+        }
+    };
+    if let Some(call) = removed {
+        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    }
+}
+
+fn register_call(
     block: *mut AsyncBlock,
     context: *mut c_void,
     identity: *const c_void,
-    _identity_name: *const u8,
     provider: Option<Provider>,
-) -> HRESULT {
-    let Some(provider) = provider else {
-        return E_INVALIDARG;
-    };
+) -> Result<Arc<Call>, HRESULT> {
+    let provider = provider.ok_or(E_INVALIDARG)?;
     if block.is_null() {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     }
     if let Some(left) = call(block) {
         // Calls are filed by block address, and one that succeeded stays
@@ -582,9 +597,9 @@ pub fn XAsyncBegin(
         // keeps its address, and a block still holding a result is in use.
         let over = *lock(&left.done);
         if !(over && zeroed(block)) {
-            return E_INVALIDARG;
+            return Err(E_INVALIDARG);
         }
-        release(block);
+        release_call(&left, block);
     }
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -597,12 +612,107 @@ pub fn XAsyncBegin(
         finished: Condvar::new(),
     });
     lock(&CALLS).insert(block as usize, call.clone());
+    Ok(call)
+}
+
+pub fn XAsyncBegin(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    _identity_name: *const u8,
+    provider: Option<Provider>,
+) -> HRESULT {
+    let call = match register_call(block, context, identity, provider) {
+        Ok(call) => call,
+        Err(hr) => return hr,
+    };
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
         complete_call(&call, block, hr, 0);
     }
     S_OK
+}
+
+/// Registers an async call whose work runs off the title thread (e.g. FIFO game
+/// save worker), returning `(is_cancelled, complete)`. Dropping `complete`
+/// without calling it completes the call with `E_ABORT` so status waiters never
+/// hang. Completion callbacks are isolated on a dedicated dispatcher thread so
+/// title code never runs on the save worker.
+pub(super) fn begin_deferred(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+) -> Result<
+    (impl FnOnce() -> bool + Send + 'static, impl FnOnce(HRESULT) + Send + 'static),
+    HRESULT,
+> {
+    extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+        S_OK
+    }
+    if block.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: the caller supplies a live block until registration succeeds.
+    let sender = if unsafe { (*block).callback.is_some() } {
+        Some(reserve_dispatch()?)
+    } else {
+        None
+    };
+    let call = register_call(block, std::ptr::null_mut(), identity, Some(provider))?;
+    // Cancellation can release the block; never look up a later call at this address.
+    let original = call.clone();
+    let is_cancelled = move || *lock(&original.done);
+    let mut pending = Deferred {
+        call,
+        address: block as usize,
+        sender,
+        result: E_ABORT,
+    };
+    let complete = move |hr| {
+        if hr != E_PENDING {
+            pending.result = hr;
+        }
+        drop(pending);
+    };
+    Ok((is_cancelled, complete))
+}
+
+type DispatchSender = std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>;
+
+fn reserve_dispatch() -> Result<DispatchSender, HRESULT> {
+    const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+    static DISPATCH: Mutex<Option<DispatchSender>> = Mutex::new(None);
+    let mut sender = lock(&DISPATCH);
+    if let Some(tx) = sender.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    std::thread::Builder::new()
+        .name("xasync-dispatch".into())
+        .spawn(move || {
+            while let Ok(dispatch) = rx.recv() {
+                dispatch();
+            }
+        })
+        .map_err(|_| E_OUTOFMEMORY)?;
+    *sender = Some(tx.clone());
+    Ok(tx)
+}
+
+struct Deferred {
+    call: Arc<Call>,
+    address: usize,
+    sender: Option<DispatchSender>,
+    result: HRESULT,
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        let dispatch = publish_call(&self.call, self.address as *mut AsyncBlock, self.result, 0);
+        if let (Some(tx), Some(dispatch)) = (&self.sender, dispatch) {
+            let _ = tx.send(Box::new(dispatch));
+        }
+    }
 }
 
 /// Queues the provider's `DoWork` on the block's work port. The work
@@ -659,7 +769,18 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// own completions name the call they belong to, not the block: if the
 /// provider already completed it, the title may have begun another call on
 /// the block, which a second complete by block would end.
-fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+fn complete_call(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    if let Some(dispatch) = publish_call(call, block, result, required_size) {
+        dispatch();
+    }
+}
+
+fn publish_call(
+    call: &Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+) -> Option<impl FnOnce() + Send + 'static> {
     extern "system" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
@@ -668,32 +789,32 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         }
     }
     if result == E_PENDING {
-        return;
+        return None;
     }
     let mut done = lock(&call.done);
     if *done {
-        return;
+        return None;
     }
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let completion_queue = routine.and_then(|_| queue(handle));
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
-        release(block);
+        release_call(call, block);
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
     *done = true;
     call.finished.notify_all();
     drop(done);
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
-        }
-    }
+    routine?;
+    let task = Task::new(block.cast(), complete);
+    Some(move || match completion_queue {
+        Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
+        _ => task.run(true),
+    })
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
@@ -1660,5 +1781,71 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn deferred_cancel_ignores_late_completion_after_reuse_or_free() {
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let ptr = &raw mut *block;
+        let (active, abandoned) = begin_deferred(ptr, std::ptr::null()).unwrap();
+        assert!(!active());
+        drop(abandoned);
+        assert_eq!(status(ptr), E_ABORT);
+        let (cancelled, old) = begin_deferred(ptr, std::ptr::null()).unwrap();
+        XAsyncCancel(ptr);
+        assert_eq!(status(ptr), E_ABORT);
+        let (released, next) = begin_deferred(ptr, std::ptr::null()).unwrap();
+        assert!(cancelled());
+        old(S_OK);
+        assert_eq!(status(ptr), E_PENDING);
+        XAsyncCancel(ptr);
+        drop(block);
+        assert!(released());
+        next(S_OK);
+    }
+
+    #[test]
+    fn deferred_immediate_callback_can_wait_for_next_fifo_job() {
+        use std::sync::mpsc::{Sender, channel};
+        type Job = Box<dyn FnOnce(HRESULT) + Send>;
+        struct Context(Sender<Job>, Sender<HRESULT>);
+
+        extern "system" fn resubmit(ptr: *mut AsyncBlock) {
+            // SAFETY: the test transfers both boxes to this single callback.
+            let mut block = unsafe { Box::from_raw(ptr) };
+            let ctx = unsafe { Box::from_raw(block.context.cast::<Context>()) };
+            block.callback = None;
+            let ptr = &raw mut *block;
+            if let Ok((_, next)) = begin_deferred(ptr, std::ptr::null())
+                && ctx.0.send(Box::new(next)).is_ok()
+            {
+                let _ = ctx.1.send(XAsyncGetStatus(ptr, true));
+            }
+        }
+
+        let mut queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 3, &mut queue), S_OK);
+        let (submit, jobs) = channel();
+        let (done, result) = channel();
+        let ptr = Box::into_raw(Box::new(AsyncBlock {
+            queue,
+            context: Box::into_raw(Box::new(Context(submit, done))).cast(),
+            callback: Some(resubmit),
+            internal: [0; 4],
+        }));
+        let (_, first) = begin_deferred(ptr, std::ptr::null()).unwrap();
+        let worker = std::thread::spawn(move || {
+            first(S_OK);
+            let next = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+            next(E_INVALIDARG);
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), E_INVALIDARG);
+        worker.join().unwrap();
+        XTaskQueueCloseHandle(queue);
     }
 }
