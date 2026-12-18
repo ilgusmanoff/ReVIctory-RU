@@ -1177,7 +1177,21 @@ impl<'a> Lower<'a> {
                 tickets = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // A compute shader with a non-waterfall `v_readfirstlane_b32` in a
+            // group larger than 32 threads must run at the console's wave width
+            // on Wave64-capable hosts (AMD) so a Wave32 8x8 tile pass cannot
+            // widen to 64 lanes (broadcasting across two console waves) and a
+            // Wave64 pass cannot narrow to 32. Groups <= 32 threads have only
+            // one console wave regardless of host width; kept off for
+            // Wave64-on-Wave32 hosts (NVIDIA/WARP) where Wave64 cannot be
+            // declared (Revive #146).
+            let needs_first_lane_wave = group > 32
+                && (wave == 32 || host_max_wave() >= 64)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             } else if host_rdna() != 0 && s.lds_dwords == 0 && rdna_wave32_cs_on() {
                 // On RDNA (2/3/4), omitting `WaveSize` lets `amdxc64` default

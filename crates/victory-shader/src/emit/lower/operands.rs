@@ -154,6 +154,21 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host
+                    && !self.x.native.wave64
+                    && !host_uses_wave32()
+                {
+                    // A Wave32 pixel/vertex program cannot declare `[WaveSize(32)]`
+                    // in DXIL SM 6.6, so a 64-lane host (AMD) runs two independent
+                    // 32-lane console waves per hardware wave: lanes 0..31 read
+                    // ballot dword 0 (`x`) and lanes 32..63 read ballot dword 1 (`y`)
+                    // (Revive #146).
+                    let lane = self
+                        .s
+                        .op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -235,6 +250,36 @@ impl<'a> Lower<'a> {
         let right = self.s.m.i32(32 - u32::from(width));
         let op = if sext { Bin::AShr } else { Bin::LShr };
         self.s.m.bin(c, op, t, right)
+    }
+
+    /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
+    /// modifiers (sign-bit moves that preserve denormals and NaN payloads;
+    /// ported from `larpcity/larp#2095`).
+    pub(super) fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = match self.src0 {
+            Some(x) if k == 0 => x,
+            _ => {
+                let x = self.operand(inst, &op)?;
+                match Self::sdwa_src(inst, k) {
+                    Some((sel, sext)) => self.select_bits(x, sel, sext),
+                    None => x,
+                }
+            }
+        };
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
     }
 
     /// A float source with its abs/neg modifiers.

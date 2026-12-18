@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use super::super::{bitcode, shader_opt};
 use super::{
     Attr, Bin, Cast, Dpp, Fields, Inst, Lower, MaskData, NULL, Operand, Reg, V, Val, Value, Why,
-    all_lane_blocks, flags, need, pred,
+    all_lane_blocks, flags, host_uses_wave32, need, pred,
 };
 
 /// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the
@@ -652,8 +652,13 @@ impl Lower<'_> {
             }
             "v_mov_b32" => {
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
-                    return float(self, a);
+                    // Sign-bit moves preserve denormals and NaN payloads (`larp#2095`).
+                    let a = self.modified_src_bits(inst, 0)?;
+                    if v.clamp || v.omod != 0 {
+                        let a = self.as_float(a);
+                        return float(self, a);
+                    }
+                    return int(self, a);
                 }
                 let src_val = match v.src.first() {
                     Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
@@ -958,10 +963,17 @@ impl Lower<'_> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
+                    // Floor the exact `x + 0.5`: an f32 addition first rounds
+                    // values just below 0.5 (e.g. 0.49999997) up to 1.0 and
+                    // shifts odd integers in [2^23, 2^24) by +1 (`larp#2095`).
+                    let down = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, down, one);
+                    a = self.s.m.select(c, up, next, down);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -1265,9 +1277,15 @@ impl Lower<'_> {
                     None => return Err(UNTRACKED),
                 };
                 if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                    // Sign-bit moves on the bits a select passes through
+                    // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN;
+                    // `larp#2095`).
+                    let (a, bb) = (
+                        self.modified_src_bits(inst, 0)?,
+                        self.modified_src_bits(inst, 1)?,
+                    );
                     let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
+                    return int(self, r);
                 }
                 let src_pair = |l: &Self, idx: usize| -> Option<[Option<V>; 2]> {
                     let r = match v.src.get(idx) {
@@ -1468,6 +1486,29 @@ impl Lower<'_> {
                     }
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host
+                    && !self.x.native.wave64
+                    && !host_uses_wave32()
+                {
+                    // In a Wave32 pixel/vertex program running as Wave64 on AMD,
+                    // `lane` (0..31, from `s_ff1` / `v_mbcnt` on this half-wave's
+                    // 32-bit ballot) is relative to this 32-lane half-wave; OR
+                    // with bit 5 of `WaveGetLaneIndex()` to address lanes 32..63
+                    // (preserving `-1` when no bit was set; Revive #146).
+                    let me = self.s.op(
+                        self.cur,
+                        "waveGetLaneIndex",
+                        Attr::ReadOnly,
+                        self.s.t.i32,
+                        111,
+                        &[],
+                    );
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -3053,12 +3094,14 @@ impl Lower<'_> {
                 }
                 let lane = {
                     let lane = self.console_lane();
-                    if every_lane && !self.x.native.wave64 {
+                    if !self.x.native.wave64
+                        && (every_lane || (self.mask_data == MaskData::Host && !host_uses_wave32()))
+                    {
                         // A wave32 program's own lane number is 0..31 on the console;
                         // a host that runs pixel waves of 64 lanes (AMD RDNA) puts two
-                        // console waves in one. Unmasked, every lane from 32 to 63 reads
-                        // 32, and glass that dithers its light grid by lane number shows
-                        // horizontal bands on 4 of every 8 rows (larp #2257).
+                        // console waves in one. Mask to 0..31 both for all-ones
+                        // dithering (`larp #2257`) and for real 32-bit half-wave
+                        // ballots from `mask_dword` (`Revive #146`).
                         m31(self, lane)
                     } else {
                         lane
@@ -3073,8 +3116,12 @@ impl Lower<'_> {
                         .s
                         .threads
                         .is_some_and(|t| t.iter().product::<u32>() <= 32);
+                    let lane_under_32 = !self.x.native.wave64
+                        && (every_lane
+                            || self.mask_data != MaskData::Host
+                            || !host_uses_wave32());
                     if name == "v_mbcnt_lo_u32_b32" {
-                        let count = if small_group {
+                        let count = if small_group || lane_under_32 {
                             lane
                         } else {
                             let k32 = k(self, 32);
@@ -3093,7 +3140,7 @@ impl Lower<'_> {
                             self.s.m.bin(c, Bin::Add, count, b)
                         });
                     }
-                    if small_group {
+                    if small_group || lane_under_32 {
                         return Ok(b);
                     }
                     if guard.is_none()

@@ -1443,3 +1443,69 @@ fn console_threads_of_multidimensional_groups_are_one_each() {
     }
     eprintln!("ran on the hardware device: {ran:#?}");
 }
+
+/// Revive #146: a 64-thread Wave32 compute shader using only a non-waterfall
+/// `v_readfirstlane_b32` must declare `WaveSize(32)` on Wave64-capable hosts
+/// (AMD RDNA) so lanes 0..31 receive 0 and lanes 32..63 receive 32 instead of
+/// widening to Wave64 and broadcasting 0 across both halves.
+#[test]
+fn wave32_compute_readfirstlane_declares_wave32_and_runs_exact_on_gpu() {
+    let body = [
+        0x7E20_0500, // v_readfirstlane_b32 s16, v0 (vop1 op 2, vdst=16, src0=v0)
+        0x7E0A_0210, // v_mov_b32 v5, s16
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000, // buffer_store_dword v5, v6, s[8:11], 0 offen
+        0x8002_0506,
+    ];
+    let native = native_of(&body, false, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let prev = lower::TEST_HOST_WAVE.replace(Some(64));
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    lower::TEST_HOST_WAVE.set(prev);
+    assert_eq!(
+        lowered.wave_size,
+        Some(32),
+        "Wave32 64-thread CS with v_readfirstlane_b32 must declare WaveSize(32)"
+    );
+    let shader = HostShader {
+        ray_queries: Default::default(),
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: Vec::new(),
+    };
+    if let Ok(mut v) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(out) = whole_uav(&shader, [0, 0], 64) {
+        for lane in 0..64usize {
+            let want = if lane < 32 { 0 } else { 32 };
+            assert_eq!(out[lane], want, "lane {lane}");
+        }
+    }
+}

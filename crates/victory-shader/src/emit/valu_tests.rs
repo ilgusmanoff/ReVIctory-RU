@@ -2557,3 +2557,77 @@ fn a_corrected_reciprocal_keeps_the_titles_ceil_at_two_on_every_host() {
         },
     );
 }
+
+/// larp #1837: `s_add_i32`, `s_addk_i32`, and `s_sub_i32` set SCC on signed
+/// 32-bit overflow.
+#[test]
+fn salu_signed_add_sub_overflow_sets_scc() {
+    let add_shader = build_valu_cs(&[
+        sop2(0x02, 16, 0, 1),     // s_add_i32 s16, s0, s1
+        sop2(0x0A, 17, 129, 128), // s_cselect_b32 s17, 1, 0
+        vop1(0x001, 0, sgpr(17)), // v_mov_b32 v0, s17
+    ]);
+    let add_cases = [
+        ([0x7FFF_FFFF, 1, 0, 0], 1),
+        ([0x8000_0000, u32::MAX, 0, 0], 1),
+        ([0x7FFF_FFFF, 0, 0, 0], 0),
+        ([0x7FFF_FFFF, u32::MAX, 0, 0], 0),
+        ([10, 20, 0, 0], 0),
+    ];
+    let add_inputs: Vec<[u32; 4]> = add_cases.iter().map(|c| c.0).collect();
+    run_cases(&add_shader, &add_inputs, |backend, i, _, got| {
+        assert_eq!(got, add_cases[i].1, "{backend}: s_add_i32 case {i}");
+    });
+
+    let sub_shader = build_valu_cs(&[
+        sop2(0x03, 16, 0, 1),     // s_sub_i32 s16, s0, s1
+        sop2(0x0A, 17, 129, 128), // s_cselect_b32 s17, 1, 0
+        vop1(0x001, 0, sgpr(17)), // v_mov_b32 v0, s17
+    ]);
+    let sub_cases = [
+        ([0x8000_0000, 1, 0, 0], 1),
+        ([0x7FFF_FFFF, u32::MAX, 0, 0], 1),
+        ([0x8000_0000, 0, 0, 0], 0),
+        ([10, 20, 0, 0], 0),
+    ];
+    let sub_inputs: Vec<[u32; 4]> = sub_cases.iter().map(|c| c.0).collect();
+    run_cases(&sub_shader, &sub_inputs, |backend, i, _, got| {
+        assert_eq!(got, sub_cases[i].1, "{backend}: s_sub_i32 case {i}");
+    });
+}
+
+/// larp #2095: exact `v_cvt_rpi_i32_f32` (no `x + 0.5` float rounding drift on
+/// `0.49999997` or odd integers in `[2^23, 2^24)`) and bitwise `abs`/`neg` on
+/// `v_mov_b32` / `v_cndmask_b32` preserving denormal and NaN payloads.
+#[test]
+fn v_cvt_rpi_and_bitwise_mov_cndmask_preserve_edge_bits() {
+    let rpi_shader = build_valu_cs(&[
+        vop1(0x00C, 0, vgpr(1)), // v_cvt_rpi_i32_f32 v0, v1
+    ]);
+    let rpi_cases = [
+        (0.49999997f32.to_bits(), 0u32),
+        (0.5f32.to_bits(), 1u32),
+        (8_388_609.0f32.to_bits(), 8_388_609u32),
+        ((-0.5f32).to_bits(), 0u32),
+        ((-0.50000006f32).to_bits(), (-1i32) as u32),
+    ];
+    let rpi_inputs: Vec<[u32; 4]> = rpi_cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+    run_cases(&rpi_shader, &rpi_inputs, |backend, i, _, got| {
+        assert_eq!(got, rpi_cases[i].1, "{backend}: v_cvt_rpi_i32_f32 case {i}");
+    });
+
+    // VOP3 `v_mov_b32_e64 v0, -|v1|` (op 0x181, abs=1, neg=1): sign bit forced to 1 without flushing denormals/NaNs.
+    let mut mov_vop3 = vop3(0x181, 0, vgpr(1), 0, 0);
+    mov_vop3[0] |= 1 << 8; // abs(src0)
+    mov_vop3[1] |= 1 << 29; // neg(src0)
+    let mov_shader = build_valu_cs(&mov_vop3);
+    let edge_bits = [
+        0x0000_0001u32, // positive denormal
+        0x7F80_0123u32, // signalling NaN payload
+        0x3F80_0000u32, // +1.0
+    ];
+    let mov_inputs: Vec<[u32; 4]> = edge_bits.iter().map(|&x| [x, 0, 0, 0]).collect();
+    run_cases(&mov_shader, &mov_inputs, |backend, i, _, got| {
+        assert_eq!(got, edge_bits[i] | 0x8000_0000, "{backend}: bitwise v_mov_b32 -|x| case {i}");
+    });
+}

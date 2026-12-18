@@ -530,6 +530,14 @@ pub fn host_max_wave() -> u32 {
         .unwrap_or_else(|| HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Whether the host GPU is known to be limited to 32-lane waves (NVIDIA).
+/// On Wave64-capable hosts (AMD RDNA, `host_max_wave() == 64`) and when the
+/// host width is unknown (`0`), this returns `false` so Wave32 shaders keep
+/// half-wave-safe lowering.
+pub(crate) fn host_uses_wave32() -> bool {
+    host_max_wave() == 32
+}
+
 thread_local! {
     pub(crate) static THREAD_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
