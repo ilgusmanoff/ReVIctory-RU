@@ -2,10 +2,10 @@
 
 # 🇷🇺 ReVIctory-RU — Russian Community Edition 🇷🇺
 
-**PGO-сборка `v65.8 GOLD` — база `v0.10.0` + `meshexact` точные динамические `setMeshOutputCounts` (`+1.15%`, 4/4 точек, `downtown_idle +2.31%`, `gt50 -22%`) + 4-слотовый HUD-less буфер Async FG ×2 + `#483/#484/#487` + `clamp_tmin` DXR + `#499/#500` + чёткая листва RT + HDR10 FG ×2**  
-*Russian community PGO build (`v65.8 GOLD`): ReVIctory `v0.10.0` + `meshexact` dynamic per-meshlet `setMeshOutputCounts` (`+1.15%` 4/4 spots, `downtown_idle +2.31%` / `1% low +3.86%`, `gt50 -22%`) + 4-slot HUD-less async FrameGen ring (`vodka v1.4.1-pre.2`) + `#483/#484/#487` + `clamp_tmin` DXR + `#499/#500` + crisp RT foliage + HDR10 FSR FrameGen 2× + `#496/#497` + Wave A/B*
+**PGO-сборка `v65.9 GOLD` — база `v0.10.0` + аппаратный FSR RCAS шарпенинг (`VICTORY_SHARPEN`) + `VICTORY_MIP_BIAS` + фиксы AMD Wave32-on-Wave64 (`Revive #146`, `+3.79%` FPS, `gt50 -48%`) + `#1837/#2095` + асинхронный `XGameSave` + SIMD XMA + `meshexact` + 4-слотовый HUD-less Async FG ×2**  
+*Russian community PGO build (`v65.9 GOLD`): ReVIctory `v0.10.0` + native FSR RCAS sharpening (`VICTORY_SHARPEN`) + `VICTORY_MIP_BIAS` + AMD Wave32-on-Wave64 fixes (`Revive #146`, `+3.79%` FPS, `1% low +3.77%`, `gt50 -48%`) + `#1837/#2095` + async `XGameSave` (`vodka-rdna #243`) + AVX2/SSE2 XMA decoder + `meshexact` + 4-slot HUD-less async FrameGen ring*
 
-[![Release](https://img.shields.io/badge/Release-v65.8%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
+[![Release](https://img.shields.io/badge/Release-v65.9%20GOLD%20(v0.10.0)-00E5C0?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ilgusmanoff/ReVIctory-RU/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU/actions)
 [![Made in Russia](https://img.shields.io/badge/%F0%9F%87%B7%F0%9F%87%BA%20Made%20in-Russia-D52B1E?style=for-the-badge)](https://github.com/ilgusmanoff/ReVIctory-RU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FF2A85?style=for-the-badge)](LICENSE)
@@ -24,10 +24,21 @@
 
 ---
 
-### 🌍 English Overview — What changed in `v65.8 GOLD`?
+### 🌍 English Overview — What changed in `v65.9 GOLD`?
 
-Every wave in `v65.8 GOLD` passed **unit tests + `dxil.dll` validation + warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, Stock 4-layer DXR 1.1, VRS=0)**:
+Every wave in `v65.9 GOLD` passed **unit tests + `dxil.dll` validation + warmed PSOs (`0` failures) + independent 4-arm SHA-256 ABBA benchmarks** on **Ryzen 9 7950X + RX 9070 XT 16 GB (3440×1440, FSR 4.1.2 Scale 0.85, Stock 4-layer DXR 1.1, VRS=0)**:
 
+- **`v65.9` — Native FSR RCAS Sharpening, Texture MIP Bias, Async `XGameSave`, SIMD XMA & AMD Wave32-on-Wave64 Shader Fixes (`TRANSLATOR_VERSION = 2604`):**
+  - **Wave 1 (`0%` shader cache rebuild; 87/87 unit tests pass):**
+    - **Native FSR RCAS sharpening (`VICTORY_SHARPEN`, default `0.20`, launcher `0.35`, `0`/`off` disables; [fidelityfx.rs](crates/victory-hle/src/modules/fidelityfx.rs)):** wires `enableSharpening` and `sharpness` into FidelityFX and DLSS dispatches (previously ignored by the runtime) and publishes the active render/output upscaler ratio.
+    - **Opt-in texture LOD mip-bias (`VICTORY_MIP_BIAS=auto|auto-soft|<offset>`, [sampler.rs](crates/victory-gpu/src/sampler.rs), [host.rs](crates/victory-gpu/src/descriptor/host.rs)):** replaces console `words[12]` bias cleanly without double-biasing, skipping comparison/reduction/flat-LOD/point samplers.
+    - **Off-thread `XGameSave` (`vodka-rdna #243`, `VICTORY_ASYNC_GAMESAVE=0` fallback; [xgamesave.rs](crates/victory-hle/src/modules/xgamesave.rs), [xasync.rs](crates/victory-hle/src/modules/xasync.rs)):** FIFO ticket-locked background save worker with `xasync-dispatch` callback isolation and clean exit drain.
+    - **SIMD XMA audio decoder (`skuza v0.7.7`, `VICTORY_XMA_SIMD=0` fallback; [xma.rs](crates/victory-formats/src/xma.rs), [audio.rs](crates/victory-hle/src/modules/audio.rs))** + **zero-flag `ClearDepthStencilView` guard (`larp #6533`, [list.rs](crates/victory-gpu/src/list.rs))**.
+    - **4-arm SHA-256 ABBA (`v65.8` → `Wave 1`, `0 compiled fresh`):** avg `49.03 → 48.78 FPS (-0.50%, ~0.15 ms RCAS pass)`, **`1% low 33.49 → 35.05 (+4.65%)`** (`motel_cruise +10.61%`, `downtown_idle +13.39%`), visibly sharper micro-textures, `0` errors, `0` `gt100`.
+  - **Wave 2 (`TRANSLATOR_VERSION = 2604`; 358/358 unit tests + 3 new live RX 9070 XT GPU/DXIL tests; 26,180/26,180 game shaders validated via `dxil.dll`, 2,763/2,763 CS 100%, `0` new errors):**
+    - **AMD Wave32-on-Wave64 fixes (`VictoryX-dev/Revive #146`, [mod.rs](crates/victory-shader/src/emit/lower/mod.rs), [operands.rs](crates/victory-shader/src/emit/lower/operands.rs), [valu.rs](crates/victory-shader/src/emit/lower/valu.rs)):** splits 64-lane AMD hardware wave ballots into independent 32-lane half-waves in `mask_dword`, ORs bit 5 in `v_readlane_b32`, masks `lane &= 31` for real ballots in `v_mbcnt_lo/hi`, and declares `WaveSize(32/64)` for non-waterfall compute `v_readfirstlane_b32` (`group > 32`) — eliminating half-wave square/banding artifacts on RDNA 3/4 and boosting Wave32 occupancy while keeping NVIDIA Wave32 DXIL untouched.
+    - **SALU & VALU correctness (`larp #1837` + `larp #2095`, [salu.rs](crates/victory-shader/src/emit/lower/salu.rs), [valu.rs](crates/victory-shader/src/emit/lower/valu.rs)):** signed overflow SCC (`sign_set`) for `s_add_i32`/`s_addk_i32`/`s_sub_i32`, bitwise `abs`/`neg` preserving denormals/NaNs on `v_mov_b32`/`v_cndmask_b32`, and exact `v_cvt_rpi_i32_f32`.
+    - **4-arm SHA-256 ABBA (`Wave 1` → `v65.9 GOLD`, `0 compiled fresh`, `5,267` loaded):** **`47.06 → 48.84 FPS (+3.79%)`**, **`1% low 31.59 → 32.78 (+3.77%)`**, **`gt50 25 → 13 (-48%)`**, `0` errors, `0` `gt100`.
 - **`v65.8` — Exact Per-Meshlet `setMeshOutputCounts` (`meshexact`) & 4-Slot Async FG HUD-less Ring:**
   - **Dynamic exact per-meshlet output counts (`VICTORY_MESH_EXACT`, default ON; `0`/`off` disables, `verify` dual-lowers; ported from `iceboerg00/larp-amd` `amd-4.7.3` / `VictoryX-dev/Revive #138`, [meshexact.rs](crates/victory-shader/src/emit/meshexact.rs), [meshcounts.rs](crates/victory-shader/src/emit/lower/meshcounts.rs)):** recovers each mesh shader's dynamic `(vertices, primitives)` from `s_sendmsg(GS_ALLOC_REQ)` at the immediate dominator of the allocation block (verified loop-free, every-lane via `all_lane_blocks`, unsplit `mesh_split == 0`, and dominating all exports) and emits `setMeshOutputCounts(min(v, max_v), min(p, max_p))` with per-export bounds and vertex-index culling instead of always allocating worst-case maxima.
   - **Offline full-corpus `dxil.dll` verification (26,180 programs, `VICTORY_MESH_EXACT=verify` and `=1`):** **8,694 / 8,694** unsplit mesh programs exact (`99.2%`, 71 safe `split mesh` fallbacks; **8,765 / 8,765 = 100%** with `VICTORY_MESH_SPLIT=0`), **`shape_mismatch = 0`**, **100% DXIL CFG dominance**, **0 new DXIL validator errors**.
@@ -86,11 +97,23 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 🇷🇺 Что нового в `v65.8 GOLD`
+## 🇷🇺 Что нового в `v65.9 GOLD`
 
-Каждая волна в `v65.8 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · Stock 4-слойный DXR 1.1 (VRS=0) · Agility SDK 1.621**.
+Каждая волна в `v65.9 GOLD` прошла **юнит-тесты + валидацию `dxil.dll` + прогрев пайплайнов (`0` ошибок) + раздельные 4-проходные ABBA-замеры с проверкой SHA-256** на стенде **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 (Scale 0.85) · Stock 4-слойный DXR 1.1 (VRS=0) · Agility SDK 1.621**.
 
 ### ⚡ Оптимизации движка (`victory.exe`, Rust)
+- **Волна `v65.9` — аппаратный FSR RCAS шарпенинг, `VICTORY_MIP_BIAS`, асинхронный `XGameSave`, SIMD XMA и фиксы AMD Wave32-on-Wave64 (`TRANSLATOR_VERSION = 2604`):**
+  - **Wave 1 (`0%` пересборки шейдерного кэша; 87/87 юнит-тестов):**
+    - **Нативный FSR RCAS шарпенинг (`VICTORY_SHARPEN`, по умолчанию `0.20`, из лаунчера `0.35`, `0`/`off` отключает; [fidelityfx.rs](crates/victory-hle/src/modules/fidelityfx.rs)):** реально включает `enableSharpening` и передаёт `sharpness` в `ffxDispatch` / DLSS (раньше галочка шарпенинга в лаунчере не читалась рантаймом!), заметно убирая «мыло» апскейла без ореолов и не трогая HUD.
+    - **Опциональный LOD mip-bias текстур (`VICTORY_MIP_BIAS=auto|auto-soft|<число>`, [sampler.rs](crates/victory-gpu/src/sampler.rs), [host.rs](crates/victory-gpu/src/descriptor/host.rs)):** заменяет консольный `words[12]` без двойного смещения, пропуская comparison/reduction/flat-LOD/point сэмплеры.
+    - **Асинхронный `XGameSave` (`vodka-rdna #243`, откат `VICTORY_ASYNC_GAMESAVE=0`; [xgamesave.rs](crates/victory-hle/src/modules/xgamesave.rs), [xasync.rs](crates/victory-hle/src/modules/xasync.rs)):** убирает запись сейвов с главного потока игры на отдельный FIFO-воркер с изоляцией коллбэков и чистым `drain_on_exit()`.
+    - **SIMD XMA аудио-декодер (`skuza v0.7.7`, откат `VICTORY_XMA_SIMD=0`; [xma.rs](crates/victory-formats/src/xma.rs), [audio.rs](crates/victory-hle/src/modules/audio.rs))** — 64-битный битовый резервуар + бит-точный AVX2/SSE2 `to_i16` + переиспользование IMDCT-буфера — и **защита от пустых `ClearDepthStencilView` (`larp #6533`, [list.rs](crates/victory-gpu/src/list.rs))**.
+    - **4-проходный SHA-256 ABBA (`v65.8` → `Wave 1`, `0 compiled fresh`):** `49.03 → 48.78 FPS (-0.50%, ~0.15 мс на проход RCAS)`, **`1% low 33.49 → 35.05 (+4.65%)`** (`motel_cruise +10.61%`, `downtown_idle +13.39%`), `0` ошибок, `0` `gt100`.
+  - **Wave 2 (`TRANSLATOR_VERSION = 2604`; 358/358 юнит-тестов + 3 новых живых GPU/DXIL теста на RX 9070 XT; оффлайн-валидация `dxil.dll` всех 26 180 шейдеров игры — `26 180/26 180`, `2 763/2 763` CS 100%, `0` новых ошибок):**
+    - **Фиксы AMD Wave32-on-Wave64 (`VictoryX-dev/Revive #146`, [mod.rs](crates/victory-shader/src/emit/lower/mod.rs), [operands.rs](crates/victory-shader/src/emit/lower/operands.rs), [valu.rs](crates/victory-shader/src/emit/lower/valu.rs)):** разделение ballot на 32-линейные полуволны в `mask_dword`, сдвиг бита 5 в `v_readlane_b32`, маска `lane & 31` для реальных ballot в `v_mbcnt_lo/hi` и явный `WaveSize(32/64)` для compute `v_readfirstlane_b32` (`group > 32`) — убирает артефакты-квадратики/полосы на RDNA 3/4 и ускоряет Wave32-шейдеры, не меняя DXIL для NVIDIA.
+    - **Точность SALU/VALU (`larp #1837` + `larp #2095`, [salu.rs](crates/victory-shader/src/emit/lower/salu.rs), [valu.rs](crates/victory-shader/src/emit/lower/valu.rs)):** signed-overflow SCC (`sign_set`) для `s_add_i32`/`s_addk_i32`/`s_sub_i32`, побитовые `abs`/`neg` для `v_mov_b32`/`v_cndmask_b32` (без порчи денормалов/NaN) и точный `v_cvt_rpi_i32_f32`.
+    - **4-проходный SHA-256 ABBA (`Wave 1` → `v65.9 GOLD`, `0 compiled fresh`, `5 267` из библиотеки):** **`47.06 → 48.84 FPS (+3.79%)`**, **`1% low 31.59 → 32.78 (+3.77%)`**, **`gt50: 25 → 13 (-48%)`**, `0` ошибок, `0` `gt100`.
+  - **Лаунчер `v65.9` (`ConfigVersion = 57`):** включает реальный FSR RCAS (`0.35`) по умолчанию, добавляет тумблер `Чёткие текстуры (MIP)` (`VICTORY_MIP_BIAS=auto-soft`), а для 24 ГБ видеокарт на 2K автоматически ставит `Scale 1.00` (нативное 2560×1440 AA без даунскейла).
 - **Волна `v65.8` — точные динамические счётчики мешлетов `meshexact` + 4-слотовый HUD-less буфер Async FrameGen ×2:**
   - **Точные `setMeshOutputCounts` (`VICTORY_MESH_EXACT`, по умолчанию ВКЛ; `0`/`off` — откат к максимумам и старому кэшу, `verify` — двойная проверка; порт `iceboerg00/larp-amd` `amd-4.7.3` / `VictoryX-dev/Revive #138`, [meshexact.rs](crates/victory-shader/src/emit/meshexact.rs), [meshcounts.rs](crates/victory-shader/src/emit/lower/meshcounts.rs)):** восстанавливает реальные динамические `(vertices, primitives)` каждого мешлета из `s_sendmsg(GS_ALLOC_REQ)` в непосредственном доминаторе (проверка отсутствия циклов, всех линий `all_lane_blocks`, `mesh_split == 0` и доминирования над всеми экспортами), убирая холостой экспорт пустых вершин и примитивов на GPU (RDNA 3 / RDNA 4 / RTX).
   - **Полная оффлайн-валидация на всех 26 180 шейдерах игры (`dxil.dll`):** **8 694 / 8 694** неразделённых mesh-шейдеров переведены в точный режим (`99.2%`, 71 безопасный fallback для `mesh_split`; **8 765 / 8 765 = 100%** при `VICTORY_MESH_SPLIT=0`), **`shape_mismatch = 0`**, **100% доминирование в DXIL CFG**, **`0` новых ошибок валидатора**.
@@ -160,7 +183,7 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 
 ---
 
-## 📊 Бенчмарк `v65.8 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
+## 📊 Бенчмарк `v65.9 GOLD` (раздельные 4-проходные SHA-256 ABBA по волнам, реальные кадры без генерации)
 
 Стенд: **Ryzen 9 7950X + RX 9070 XT 16 GB · 3440×1440 · FSR 4.1.2 Scale 0.85 (2904×1216) · Stock 4-слойный DXR 1.1 (VRS=0) · LOD 0.75/1.60 · VRAM 83/88 · decalQuality=2 · Agility SDK 1.621**  
 *(с Async Frame Generation ×2 на экране честные ×2 от цифр ниже и в SDR, и в HDR10)*:
@@ -174,12 +197,14 @@ Run **`launcher/Victory-Launcher.cmd`** (or build from source below).
 | **`v65.7` Этап 1A (`#484+#487`):** `v65.6` → **`Stage 1A`** *(Stock RT)* | 57.24 → **56.69** | 45.67 → **47.94** *(+4.96%)* | 44.44 → **44.00** | 37.80 → **41.11** *(+8.76%)* | 46.29 → **47.43** *(+2.47%)* | 32.29 → **34.59** *(+2.30)* | 10 → **6** *(-40%)* |
 | **`v65.7` Этап 2 (`#483+tmin`):** `Stage 1A` → **`v65.7 GOLD`** *(Stock RT)* | 56.87 → **56.62** *(повтор: 56.88)* | 48.09 → **47.38** *(повтор: 47.47)* | 43.19 → **47.37** *(+9.69%)* | 39.36 → **40.59** *(повтор: 41.02)* | 46.87 → **47.99** *(повтор: **47.98**)* | 33.71 → **34.22** *(повтор: **35.55**)* | 7 → **2** *(повтор: **0**)* |
 | **`v65.8` (`meshexact` + FG4):** `v65.7` → **`v65.8 GOLD`** *(Stock RT)* | 54.44 → **55.31** *(+1.61%)* | 47.28 → **47.45** *(+0.36%)* | 43.37 → **44.37** *(+2.31%)* | 39.27 → **39.34** *(p99 −1.8 мс)* | 46.09 → **46.62** *(+1.15%)* | 33.60 → **33.31** *(downtown +3.86%)* | 9 → **7** *(-22%)* |
+| **`v65.9` Wave 1 (RCAS + Save + XMA):** `v65.8` → **`Wave 1`** *(Stock RT, RCAS 0.20)* | 57.75 → **57.25** *(+0.15 мс RCAS)* | 49.30 → **49.40** *(1% +10.6%)* | 47.24 → **48.19** *(1% +13.4%)* | 41.82 → **40.30** | 49.03 → **48.78** *(-0.50%)* | 33.49 → **35.05** *(+4.65%)* | 5 → **14** *(0 gt100)* |
+| **`v65.9` Wave 2 (`#146+#1837+#2095`):** `Wave 1` → **`v65.9 GOLD`** *(Stock RT, RCAS 0.20)* | 56.44 → **58.12** *(+2.99%)* | 48.87 → **48.48** *(1% +13.4%)* | 46.44 → **48.62** *(+4.72%)* | 36.52 → **40.16** *(+9.98%)* | 47.06 → **48.84** *(+3.79%)* | 31.59 → **32.78** *(+3.77%)* | 25 → **13** *(-48%)* |
 
 ---
 
 ## 🚀 Быстрый старт / Quick Start
 
-1. Скачай архив **`ReVIctory-RU-v65.8-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5, автоматически включает AVX-512 BCPack на поддерживаемых CPU) или собери из исходников.
+1. Скачай архив **`ReVIctory-RU-v65.9-GOLD.zip`** из **[Releases](https://github.com/ilgusmanoff/ReVIctory-RU/releases)** (портативная PGO-сборка `x86-64-v3`, работает на всех CPU Intel Haswell+ / AMD Zen 1–5, автоматически включает AVX-512 BCPack на поддерживаемых CPU) или собери из исходников.
 2. Запусти **`Victory-Launcher.cmd`** (или **`launcher/Victory-Launcher.cmd`** из репозитория).
 3. Во вкладке **«Система»** нажми **«Выбрать...»** и укажи исполняемый файл своей легальной копии тайтла.
 4. Выбери профиль экрана и режим (**Макс FPS** или **Ray Tracing**) и жми **`▶ ИГРАТЬ`**.

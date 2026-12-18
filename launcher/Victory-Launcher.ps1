@@ -257,11 +257,11 @@ function Load-Config($hw) {
     if (-not $cfg) {
         $prof = if ($hw.IsUltrawide) { 'ultrawide' } elseif ($hw.ScreenWidth -ge 3840) { 'tv4k' } elseif ($hw.ScreenWidth -ge 2560) { '2k' } else { '1080p' }
         $cfg = [pscustomobject]@{
-            ConfigVersion  = 56
+            ConfigVersion  = 57
             GameExe        = (AutoFind-GameExe)
             DisplayProfile = $prof
             Upscaler       = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-            Scale          = $(if ($prof -eq 'tv4k' -and $hw.VramGb -le 18) { '0.67' } elseif ($hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -in @('2k', 'ultrawide')) { '0.85' } else { '0.75' })
+            Scale          = $(if ($prof -eq 'tv4k' -and $hw.VramGb -le 18) { '0.67' } elseif ($hw.VramGb -le 13) { '0.67' } elseif ($hw.VramGb -gt 18 -and $prof -eq '2k') { '1.0' } elseif ($hw.VramGb -gt 18 -and $prof -eq 'ultrawide') { '0.85' } else { '0.75' })
             LodPreset      = $(if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) { 'ultra' } elseif ($hw.LogicalCores -ge 16) { 'off' } else { 'mild' })
             MipDropMode    = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
             FrameGen       = $true
@@ -274,7 +274,8 @@ function Load-Config($hw) {
             DirectMouse    = $true
             HwRt            = $false
             Vrs             = $false
-            CasSharpen      = $false
+            CasSharpen      = $true
+            MipBias         = ($hw.VramGb -gt 18)
             NightShadowLift = $false
             CompactHud      = $false
             ReverbBypass    = $false
@@ -291,6 +292,7 @@ function Load-Config($hw) {
         @('HwRt', $false),
         @('Vrs', $false),
         @('CasSharpen', $true),
+        @('MipBias', ($hw.VramGb -gt 18)),
         @('NightShadowLift', $false),
         @('CompactHud', $false),
         @('ReverbBypass', $false),
@@ -301,17 +303,22 @@ function Load-Config($hw) {
             $cfg | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
         }
     }
-    if ([int]$cfg.ConfigVersion -lt 56) {
-        # Auto-migrate stale configs (keep RDNA 3 on native FSR 3.1 without glare; 24GB 2K/UW -> 0.85 + ultra LOD + full volumetrics, HDR off on non-UW, VRS off for crisp foliage)
+    if ([int]$cfg.ConfigVersion -lt 57) {
+        # Auto-migrate to v65.9: real FSR RCAS sharpening ON, RDNA 3 on native FSR 3.1, 24GB 2K -> Native AA 1.0 + Ultra LOD + MipBias, VRS off
         if ($hw.IsRdna3 -and $cfg.Upscaler -eq 'fsr4') { $cfg.Upscaler = 'fsr3' }
-        if ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -in @('2k', 'ultrawide') -and $cfg.Scale -eq '0.75') { $cfg.Scale = '0.85' }
-        if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) {
-            if ($cfg.LodPreset -in @('off', 'mild', 'city', 'hydra', 'low')) { $cfg.LodPreset = 'ultra' }
-            $cfg.LowVolumetrics = $false
+        $cfg.CasSharpen = $true
+        $cfg.Vrs = $false
+        if ($hw.VramGb -gt 18) {
+            $cfg.MipBias = $true
+            if ($cfg.DisplayProfile -eq '2k' -and -not $cfg.HwRt -and $cfg.Scale -in @('0.75', '0.85')) { $cfg.Scale = '1.0' }
+            elseif ($cfg.DisplayProfile -eq 'ultrawide' -and $cfg.Scale -eq '0.75') { $cfg.Scale = '0.85' }
+            if ($hw.LogicalCores -ge 16) {
+                if ($cfg.LodPreset -in @('off', 'mild', 'city', 'hydra', 'low')) { $cfg.LodPreset = 'ultra' }
+                $cfg.LowVolumetrics = $false
+            }
         }
         if ($cfg.Hdr -and $cfg.DisplayProfile -ne 'ultrawide') { $cfg.Hdr = $false }
-        $cfg.Vrs = $false
-        $cfg.ConfigVersion = 56
+        $cfg.ConfigVersion = 57
         Save-Config $cfg
     }
     if (-not $cfg.GameExe -or -not (Test-Path $cfg.GameExe)) {
@@ -574,7 +581,8 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
         $e['VICTORY_HDR_PAPER_WHITE'] = '260'
     }
 
-    if ($cfg.CasSharpen) { $e['VICTORY_SHARPEN'] = '0.35' }
+    $e['VICTORY_SHARPEN'] = $(if ($cfg.CasSharpen) { '0.35' } else { '0' })
+    if ($cfg.MipBias) { $e['VICTORY_MIP_BIAS'] = 'auto-soft' }
     if ($cfg.NightShadowLift) { $e['VICTORY_SHADOW_LIFT'] = '0.35'; $e['VICTORY_AMBIENT_NIGHT'] = '1' }
     if ($cfg.CompactHud) { $e['VICTORY_HUD_SCALE'] = '0.85' }
     if ($cfg.ReverbBypass) { $e['VICTORY_DSP_BYPASS'] = '1' }
@@ -1460,7 +1468,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v65.8 GOLD PGO · meshexact + 4-slot FG + #483/#484/#487 + Stock RT" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65.9 GOLD PGO · FSR RCAS + AMD Wave32 #146 + async Save + XMA SIMD" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1642,8 +1650,10 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                 <CheckBox x:Name="chkLowVol" Content="Лёгкий туман" Style="{StaticResource ToggleTile}"/>
                                 <CheckBox x:Name="chkCpuTurbo" Content="CPU-турбо теней" Style="{StaticResource ToggleTile}"
                                           ToolTip="2 каскада теней, без тесселяции деревьев, LOD 0.6 — разгружает 6–8 ядерные CPU."/>
-                                <CheckBox x:Name="chkCas" Content="Чёткость CAS" Style="{StaticResource ToggleTile}"
-                                          ToolTip="UI-безопасный 5-tap CAS шарпенинг 0.35 (улучшает чёткость 3D, не трогает текст и HUD)."/>
+                                <CheckBox x:Name="chkCas" Content="Чёткость FSR RCAS" Style="{StaticResource ToggleTile}"
+                                          ToolTip="Аппаратный FSR RCAS шарпенинг 0.35 (убирает мыло апскейла в 3D, не трогает текст и HUD; Выкл = 0)."/>
+                                <CheckBox x:Name="chkMipBias" Content="Чёткие текстуры (MIP)" Style="{StaticResource ToggleTile}"
+                                          ToolTip="VICTORY_MIP_BIAS=auto-soft — компенсирует размытие текстур при апскейле FSR без мерцания (заменяет консольный LOD bias)."/>
                                 <CheckBox x:Name="chkNightLift" Content="Ночной свет теней" Style="{StaticResource ToggleTile}"
                                           ToolTip="Мягкий ночной shadow-lift 0.35 (высветляет глухие тени ночью, днём не влияет)."/>
                                 <CheckBox x:Name="chkCompactHud" Content="Компактный HUD (85%)" Style="{StaticResource ToggleTile}"
@@ -1792,7 +1802,7 @@ foreach ($name in @(
     'btnProfUltrawide','btnProfTv4k','btnProf2k','btnProf1080p',
     'chkHwRt','chkFg','chkHdr','chkDirectMouse','chkSkipIntro',
     'cmbUpscaler','cmbScale','cmbLod','cmbMipDrop',
-    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkNightLift','chkCompactHud','chkReverbBypass','chkSplitUi1440','chkSmoothSteering',
+    'chkAsyncFg','chkBorderless','chkLowVol','chkCpuTurbo','chkCas','chkMipBias','chkNightLift','chkCompactHud','chkReverbBypass','chkSplitUi1440','chkSmoothSteering',
     'txtGameExe','btnBrowse','btnWarm','btnWarmBoth','btnHvci','btnRxTweaks','btnApollo','btnLog','btnOpenLogs','btnShortcut',
     'btnBenchCurrent','btnBenchRtAb','btnBenchScaleAb','btnBenchLast',
     'lblStatus','progress','btnPlay','txtPlayBtn','btnPlayTv'
@@ -1973,6 +1983,7 @@ function Sync-ConfigToUI {
     $ui.chkDirectMouse.IsChecked = [bool]$cfg.DirectMouse
     $ui.chkHwRt.IsChecked        = [bool]$cfg.HwRt
     $ui.chkCas.IsChecked          = [bool]$cfg.CasSharpen
+    $ui.chkMipBias.IsChecked      = [bool]$cfg.MipBias
     $ui.chkNightLift.IsChecked    = [bool]$cfg.NightShadowLift
     $ui.chkCompactHud.IsChecked   = [bool]$cfg.CompactHud
     $ui.chkReverbBypass.IsChecked = [bool]$cfg.ReverbBypass
@@ -1999,6 +2010,7 @@ function Sync-UIToConfig([bool]$recheckCache = $false) {
     $cfg.DirectMouse    = ($ui.chkDirectMouse.IsChecked -eq $true)
     $cfg.HwRt            = ($ui.chkHwRt.IsChecked -eq $true)
     $cfg.CasSharpen      = ($ui.chkCas.IsChecked -eq $true)
+    $cfg.MipBias         = ($ui.chkMipBias.IsChecked -eq $true)
     $cfg.NightShadowLift = ($ui.chkNightLift.IsChecked -eq $true)
     $cfg.CompactHud      = ($ui.chkCompactHud.IsChecked -eq $true)
     $cfg.ReverbBypass    = ($ui.chkReverbBypass.IsChecked -eq $true)
@@ -2174,6 +2186,7 @@ function Do-Launch([bool]$ForceTv4k) {
         HwRt            = $(if ($ForceTv4k) { $false } else { [bool]$cfg.HwRt })
         Vrs             = $(if ($ForceTv4k) { $false } else { [bool]$cfg.Vrs })
         CasSharpen      = [bool]$cfg.CasSharpen
+        MipBias         = [bool]$cfg.MipBias
         NightShadowLift = [bool]$cfg.NightShadowLift
         CompactHud      = $(if ($ForceTv4k) { $false } else { [bool]$cfg.CompactHud })
         ReverbBypass    = [bool]$cfg.ReverbBypass
@@ -2306,10 +2319,12 @@ $ui.btnPresetFps.Add_Click({
     $cfg.FrameGen = $true
     $cfg.AsyncFrameGen = [bool]$hw.IsRdna4
     $cfg.Upscaler = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
-    $cfg.Scale = $(if ($hw.VramGb -le 13) { '0.67' } elseif ($cfg.DisplayProfile -eq 'tv4k') { if ($hw.VramGb -gt 18) { '0.75' } else { '0.67' } } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -in @('2k', 'ultrawide')) { '0.85' } else { '0.75' })
+    $cfg.Scale = $(if ($hw.VramGb -le 13) { '0.67' } elseif ($cfg.DisplayProfile -eq 'tv4k') { if ($hw.VramGb -gt 18) { '0.75' } else { '0.67' } } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k') { '1.0' } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq 'ultrawide') { '0.85' } else { '0.75' })
     $cfg.LodPreset = $(if ($hw.VramGb -gt 18 -and $hw.LogicalCores -ge 16) { 'ultra' } else { 'off' })
     $cfg.LowVolumetrics = (-not ($hw.IsRdna4 -or $hw.VramGb -gt 18))
     $cfg.MipDropMode = $(if ($hw.VramGb -le 13) { 'on' } else { 'off' })
+    $cfg.CasSharpen = $true
+    $cfg.MipBias = ($hw.VramGb -gt 18)
     $cfg.Vrs = $false
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
     Set-Status 'Применён пресет «Макс FPS (No-RT)».' '#00E5C0'
@@ -2320,11 +2335,13 @@ $ui.btnPresetRt.Add_Click({
     $cfg.FrameGen = $true
     $cfg.AsyncFrameGen = [bool]$hw.IsRdna4
     $cfg.Upscaler = $(if ($hw.IsNvidia40Plus) { 'dlss' } elseif ($hw.IsRdna4) { 'fsr4' } else { 'fsr3' })
+    $cfg.CasSharpen = $true
+    $cfg.MipBias = ($hw.VramGb -gt 18)
     if ($hw.VramGb -le 13) {
         $cfg.Scale = '0.67'
         $cfg.MipDropMode = 'on'
     } elseif ($cfg.DisplayProfile -eq 'tv4k') {
-        $cfg.Scale = '0.67'
+        $cfg.Scale = $(if ($hw.VramGb -gt 18) { '0.75' } else { '0.67' })
     } elseif ($hw.VramGb -gt 18) {
         $cfg.Scale = $(if ($cfg.DisplayProfile -eq '2k') { '0.85' } else { '0.75' })
         $cfg.LodPreset = 'ultra'
@@ -2338,7 +2355,7 @@ $ui.btnPresetRt.Add_Click({
     }
     $cfg.Vrs = $false
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
-    Set-Status 'Включён «Ray Tracing (DXR 1.1)» — чёткая листва (VRS OFF + Stock RT на 16+ ГБ).' '#FF7EB3'
+    Set-Status 'Включён «Ray Tracing (DXR 1.1)» — чёткая листва + FSR RCAS (VRS OFF + Stock RT на 16+ ГБ).' '#FF7EB3'
 })
 
 $ui.btnPresetUltra.Add_Click({
@@ -2346,20 +2363,22 @@ $ui.btnPresetUltra.Add_Click({
     $cfg.Vrs = $false
     $cfg.LodPreset = 'ultra'
     $cfg.LowVolumetrics = $false
-    $cfg.Scale = $(if ($cfg.DisplayProfile -eq 'tv4k') { '0.67' } elseif ($hw.VramGb -ge 15) { '0.85' } else { '0.75' })
+    $cfg.CasSharpen = $true
+    $cfg.MipBias = $true
+    $cfg.Scale = $(if ($cfg.DisplayProfile -eq 'tv4k' -and $hw.VramGb -le 18) { '0.67' } elseif ($hw.VramGb -gt 18 -and $cfg.DisplayProfile -eq '2k') { '1.0' } elseif ($hw.VramGb -ge 15) { '0.85' } else { '0.75' })
     $cfg.MipDropMode = $(if ($hw.VramGb -gt 18) { 'off' } elseif ($hw.VramGb -le 13) { 'on' } else { 'auto' })
     Sync-ConfigToUI; Save-Config $cfg; Refresh-CachePillOnly
-    Set-Status 'Применён пресет «Ультра-чёткость (LOD 1.0 + Тени 2K)».' '#FFB347'
+    Set-Status 'Применён пресет «Ультра-чёткость (LOD 1.0 + Тени 2K + FSR RCAS + MIP)».' '#FFB347'
 })
 
 # Display profiles
 $ui.btnProfUltrawide.Add_Click({ $cfg.DisplayProfile = 'ultrawide'; if ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
-$ui.btnProfTv4k.Add_Click({ $cfg.DisplayProfile = 'tv4k'; $cfg.Scale = '0.67'; Sync-ConfigToUI; Save-Config $cfg })
-$ui.btnProf2k.Add_Click({ $cfg.DisplayProfile = '2k'; if ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
+$ui.btnProfTv4k.Add_Click({ $cfg.DisplayProfile = 'tv4k'; $cfg.Scale = $(if ($hw.VramGb -gt 18) { '0.75' } else { '0.67' }); Sync-ConfigToUI; Save-Config $cfg })
+$ui.btnProf2k.Add_Click({ $cfg.DisplayProfile = '2k'; if ($hw.VramGb -gt 18 -and -not $cfg.HwRt) { $cfg.Scale = '1.0' } elseif ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
 $ui.btnProf1080p.Add_Click({ $cfg.DisplayProfile = '1080p'; if ($cfg.Scale -eq '0.67' -and $hw.VramGb -ge 15) { $cfg.Scale = '0.75' }; Sync-ConfigToUI; Save-Config $cfg })
 
 foreach ($cb in @($ui.cmbUpscaler,$ui.cmbScale,$ui.cmbLod,$ui.cmbMipDrop)) { $cb.Add_SelectionChanged({ Sync-UIToConfig $false }) }
-foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkNightLift,$ui.chkCompactHud,$ui.chkReverbBypass,$ui.chkSplitUi1440,$ui.chkSmoothSteering)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
+foreach ($ck in @($ui.chkFg,$ui.chkAsyncFg,$ui.chkHdr,$ui.chkSkipIntro,$ui.chkBorderless,$ui.chkLowVol,$ui.chkCpuTurbo,$ui.chkDirectMouse,$ui.chkCas,$ui.chkMipBias,$ui.chkNightLift,$ui.chkCompactHud,$ui.chkReverbBypass,$ui.chkSplitUi1440,$ui.chkSmoothSteering)) { $ck.Add_Click({ Sync-UIToConfig $false }) }
 $ui.chkHwRt.Add_Click({ Sync-UIToConfig $true })
 
 $ui.btnBrowse.Add_Click({ Pick-GameExe })
