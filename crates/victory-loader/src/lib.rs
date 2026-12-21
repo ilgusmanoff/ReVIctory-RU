@@ -24,6 +24,10 @@
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
+pub mod after;
+#[cfg(windows)]
+pub mod record_room;
+#[cfg(windows)]
 pub mod camera_hook;
 #[cfg(windows)]
 pub mod console_insn;

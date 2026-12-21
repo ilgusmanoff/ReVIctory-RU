@@ -396,6 +396,40 @@ function Toggle-RxTweaks([bool]$Apply) {
     return $(if ($Apply) { "Твики травы и теней применены ($cnt файл)." } else { "Оригинальные настройки восстановлены ($cnt файл)." })
 }
 
+function Sync-Ps5ProSettingsXml([bool]$Enable) {
+    $files = Find-SettingsXmlFiles
+    if ($files.Count -eq 0) { return }
+    $vals = if ($Enable) {
+        [ordered]@{
+            directionalScreenSpaceShadowQuality    = '2.000000'
+            rtLODLightShadows                      = 'true'
+            shadowLongShadows                      = 'true'
+            volumetricsRaymarchResolutionUnclamped = 'true'
+            mapMSAA                                = 'true'
+        }
+    } else {
+        [ordered]@{
+            directionalScreenSpaceShadowQuality    = '0.000000'
+            rtLODLightShadows                      = 'false'
+            shadowLongShadows                      = 'false'
+            volumetricsRaymarchResolutionUnclamped = 'false'
+            mapMSAA                                = 'false'
+        }
+    }
+    foreach ($file in $files) {
+        try {
+            $orig = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
+            $t = $orig
+            foreach ($k in $vals.Keys) {
+                $t = [regex]::Replace($t, "(<$k value="")[^""]*(""\s*/>)", "`${1}$($vals[$k])`${2}")
+            }
+            if ($t -ne $orig) {
+                [IO.File]::WriteAllText($file, $t, [Text.UTF8Encoding]::new($false))
+            }
+        } catch {}
+    }
+}
+
 function Get-LogDir {
     if (Is-PortableLayout) { return (Join-Path $ScriptDir 'logs') }
     return (Join-Path $env:LOCALAPPDATA 'revictory\logs')
@@ -595,7 +629,11 @@ function Build-EnvMap($cfg, $hw, [bool]$BgVramRunning) {
     # ── Quality & LOD (crisp long-range shadows =2, full trees/imposters & volumetrics on Ultra) ──
     $volQ = if ($cfg.LowVolumetrics) { '1' } else { '2' }
     $volRay = if ($cfg.LowVolumetrics) { '0' } else { '1' }
-    if ($cfg.LodPreset -eq 'ultra') {
+    if ($cfg.LodPreset -eq 'ps5pro') {
+        # PS5 Pro detail (VODKA 0.8 proDetail): High/Ultra shadows, GI, reflections, lighting, hair, tessellation, water; medium volumetrics.
+        # VRS stays strictly controlled by $cfg.Vrs (never forced on).
+        $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,globalIlluminationQuality=2,reflectionQuality=2,mirrorQuality=2,lightingQuality=2,particleQuality=2,tessellation=2,textureQuality=2,hairQuality=2,volumetricsQuality=1,volumetricsLightingQuality=1,volumetricsRaymarchQuality=1,waterQuality=2,waterReflectionQuality=2,waterLightingQuality=2,waterSimulationQuality=2,waterRefractionQuality=2,waterTessellationQuality=2,decalQuality=2,terrainQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,ambientLightingQuality=2,particleLightingQuality=2,scatteringVolumeQuality=2,computeScratchQuality=1"
+    } elseif ($cfg.LodPreset -eq 'ultra') {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=2,localShadowQuality=2,terrainQuality=2,terrainShadowQuality=2,treeQuality=2,imposterQuality=2,volumetricsQuality=$volQ,volumetricsRaymarchQuality=$volRay,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
     } elseif ($cfg.LodPreset -in @('mild', 'city', 'hydra', 'low')) {
         $e['VICTORY_TITLE_QUALITY'] = "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=$volQ,volumetricsRaymarchQuality=0,waterQuality=2,waterReflectionQuality=2,decalQuality=2,computeScratchQuality=1"
@@ -1083,6 +1121,7 @@ if ($Quick) {
                 Invoke-WarmUsed $victoryExe $envMap | Out-Null
             }
         }
+        Sync-Ps5ProSettingsXml ($cfg.LodPreset -eq 'ps5pro')
         $res = Launch-GameAndWait $victoryExe $cfg.GameExe $envMap $cfg.DisplayProfile
         exit $res.ExitCode
     }
@@ -1094,7 +1133,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ReVIctory RU v65.8 GOLD — Launcher"
+        Title="ReVIctory RU v65.10 GOLD — Launcher"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType"
@@ -1468,7 +1507,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Border CornerRadius="5" Background="#CC10282A" BorderBrush="#00CFAF" BorderThickness="1" Padding="8,2">
-                                        <TextBlock Text="v65.9 GOLD PGO · FSR RCAS + AMD Wave32 #146 + async Save + XMA SIMD" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
+                                        <TextBlock Text="v65.10 GOLD PGO · record_room 40k + PS5 Pro + RCAS + AMD Wave32 #146" FontFamily="Segoe UI Semibold" FontSize="11" Foreground="#00F0C8"/>
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="lblHw" Text="Определение оборудования..." FontFamily="Segoe UI" FontSize="12" Foreground="#DCE4F5" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -1627,6 +1666,7 @@ if ($Profile) { $cfg.DisplayProfile = $Profile.ToLowerInvariant() }
                                     <ComboBoxItem Content="City (0.50 — плотный город)"/>
                                     <ComboBoxItem Content="Hydra (0.35)"/>
                                     <ComboBoxItem Content="Low (0.25 — 6 ядер)"/>
+                                    <ComboBoxItem Content="PS5 Pro (Ultra/High — как в VODKA 0.8)"/>
                                 </ComboBox>
                             </StackPanel>
 
@@ -1970,7 +2010,7 @@ function Sync-ConfigToUI {
 
     $ui.cmbUpscaler.SelectedIndex = $(if ($cfg.Upscaler -eq 'fsr3') { 1 } elseif ($cfg.Upscaler -eq 'dlss') { 2 } elseif ($cfg.Upscaler -eq 'native') { 3 } else { 0 })
     $ui.cmbScale.SelectedIndex    = $(if ($cfg.Scale -eq '0.67') { 1 } elseif ($cfg.Scale -eq '0.85') { 2 } elseif ($cfg.Scale -eq '1.0') { 3 } else { 0 })
-    $ui.cmbLod.SelectedIndex      = $(if ($cfg.LodPreset -eq 'ultra') { 0 } elseif ($cfg.LodPreset -eq 'mild') { 2 } elseif ($cfg.LodPreset -eq 'city') { 3 } elseif ($cfg.LodPreset -eq 'hydra') { 4 } elseif ($cfg.LodPreset -eq 'low') { 5 } else { 1 })
+    $ui.cmbLod.SelectedIndex      = $(if ($cfg.LodPreset -eq 'ultra') { 0 } elseif ($cfg.LodPreset -eq 'mild') { 2 } elseif ($cfg.LodPreset -eq 'city') { 3 } elseif ($cfg.LodPreset -eq 'hydra') { 4 } elseif ($cfg.LodPreset -eq 'low') { 5 } elseif ($cfg.LodPreset -eq 'ps5pro') { 6 } else { 1 })
     $ui.cmbMipDrop.SelectedIndex  = $(if ($cfg.MipDropMode -eq 'off') { 1 } elseif ($cfg.MipDropMode -eq 'on') { 2 } else { 0 })
 
     $ui.chkFg.IsChecked          = [bool]$cfg.FrameGen
@@ -1998,7 +2038,7 @@ function Sync-UIToConfig([bool]$recheckCache = $false) {
     if ($script:loadingUi) { return }
     $cfg.Upscaler       = @('fsr4','fsr3','dlss','native')[$ui.cmbUpscaler.SelectedIndex]
     $cfg.Scale          = @('0.75','0.67','0.85','1.0')[$ui.cmbScale.SelectedIndex]
-    $cfg.LodPreset      = @('ultra','off','mild','city','hydra','low')[$ui.cmbLod.SelectedIndex]
+    $cfg.LodPreset      = @('ultra','off','mild','city','hydra','low','ps5pro')[$ui.cmbLod.SelectedIndex]
     $cfg.MipDropMode    = @('auto','off','on')[$ui.cmbMipDrop.SelectedIndex]
     $cfg.FrameGen       = ($ui.chkFg.IsChecked -eq $true)
     $cfg.AsyncFrameGen  = ($ui.chkAsyncFg.IsChecked -eq $true)
@@ -2217,6 +2257,7 @@ function Do-Launch([bool]$ForceTv4k) {
     $ui.progress.Visibility = 'Collapsed'
     Set-Status ("Игра запущена ({0} · {1}{2})..." -f $runCfg.DisplayProfile.ToUpperInvariant(), $modeLabel, $mipNote) '#00E5C0'
     $win.WindowState = 'Minimized'
+    Sync-Ps5ProSettingsXml ($runCfg.LodPreset -eq 'ps5pro')
     $res = Launch-GameAndWait $victoryExe $runCfg.GameExe $envMap $runCfg.DisplayProfile
     $win.WindowState = 'Normal'
     if ($res.ExitCode -eq 0 -or $res.ExitCode -eq -1073741510) {
@@ -2289,6 +2330,7 @@ function Do-AutoBench([string]$mode) {
         $ui.progress.IsIndeterminate = $false
         $ui.progress.Visibility = 'Collapsed'
         $win.WindowState = 'Minimized'
+        Sync-Ps5ProSettingsXml ($cs.Cfg.LodPreset -eq 'ps5pro')
         $res = Run-BenchCase $victoryExe $cfg.GameExe $envMap $cs.Tag $cs.Label $benchToml
         $results += $res
         Start-Sleep -Seconds 2

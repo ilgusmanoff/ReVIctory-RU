@@ -461,6 +461,9 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe {
             victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
+            // Draw-record pool: room for 40,000 records and a guard at the
+            // allocator's null end (Vodka #3802, `record_room.rs`).
+            victory_loader::record_room::install(&hash, image.base());
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
             // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
             victory_loader::memory_budget::apply_asked(image.base(), size);
